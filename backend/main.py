@@ -41,9 +41,12 @@ from backend.script_analyzer import (
     normalize_motion,
     normalize_transition,
 )
-from backend.voice import generate_voice
+from backend.captions import build_video_captions, write_bilingual_ass
+from backend.voice import generate_voice, generate_voice_with_timings
 from backend.visuals import generate_visual
 from backend.renderer import media_duration, render_video
+
+_ORIGINAL_GENERATE_VOICE = generate_voice
 
 STORYBOARD_SCHEMA_VERSION = "2.0"
 
@@ -94,6 +97,7 @@ def _save_storyboard(
     adjustment_attempts: list[dict] | None = None,
     duration_evaluation: dict | None = None,
     performance_profile: dict | None = None,
+    captions: dict | None = None,
     warnings: list[str] | None = None,
 ) -> Path:
     en_est_total = estimate_scenes_duration(scenes, "en", ENGLISH_VOICE) if request.generate_english else None
@@ -127,6 +131,7 @@ def _save_storyboard(
         "adjustment_attempts": list(adjustment_attempts or []),
         "duration_evaluation": dict(duration_evaluation or {}),
         "performance_profile": dict(performance_profile or {}),
+        "captions": dict(captions or {}),
         "warnings": list(warnings or []),
         "scenes": [
             {
@@ -190,6 +195,24 @@ def _call_duration_helper(fn, *args, profiler: StageProfiler | None = None, **kw
     return fn(*args, **kwargs)
 
 
+def _call_render_video(
+    render_scenes: list[dict],
+    audio_paths: list[Path],
+    image_paths: list[Path],
+    output_path: Path,
+    *,
+    caption_plan=None,
+    ass_output_path: Path | None = None,
+) -> float:
+    sig = inspect.signature(render_video)
+    kwargs: dict = {}
+    if "caption_plan" in sig.parameters:
+        kwargs["caption_plan"] = caption_plan
+    if "ass_output_path" in sig.parameters:
+        kwargs["ass_output_path"] = ass_output_path
+    return render_video(render_scenes, audio_paths, image_paths, output_path, **kwargs)
+
+
 def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> list[dict]:
     normalized_scenes = []
     for idx, scene in enumerate(scenes, start=1):
@@ -235,11 +258,13 @@ def _synthesize_language_audio(
     previous_texts: list[str] | None = None,
     previous_paths: list[Path] | None = None,
     previous_durations: list[float] | None = None,
+    previous_timings: list[list[dict]] | None = None,
     profiler: StageProfiler | None = None,
-) -> tuple[list[Path], list[float], list[str]]:
+) -> tuple[list[Path], list[float], list[str], list[list[dict]]]:
     audio_paths: list[Path] = []
     durations: list[float] = []
     texts: list[str] = []
+    timings: list[list[dict]] = []
     for i, scene in enumerate(scenes, start=1):
         text = scene["narration_en"] if language == "en" else scene["narration_te"]
         texts.append(text)
@@ -254,20 +279,32 @@ def _synthesize_language_audio(
         ):
             audio_paths.append(previous_paths[i - 1])
             durations.append(previous_durations[i - 1])
+            cached_events = (
+                previous_timings[i - 1]
+                if previous_timings is not None and i - 1 < len(previous_timings)
+                else []
+            )
+            timings.append(cached_events)
             continue
 
         t0 = time.perf_counter()
-        audio_path = generate_voice(text, language, job_dir / f"{label}_{i:02d}.mp3")
+        target_audio_path = job_dir / f"{label}_{i:02d}.mp3"
+        if generate_voice is _ORIGINAL_GENERATE_VOICE:
+            audio_path, raw_events = generate_voice_with_timings(text, language, target_audio_path)
+        else:
+            audio_path = generate_voice(text, language, target_audio_path)
+            raw_events = []
         if profiler is not None:
             profiler.record("edge_tts_synthesis", time.perf_counter() - t0, calls=1)
         audio_paths.append(audio_path)
+        timings.append(raw_events)
         try:
             durations.append(media_duration(audio_path))
         except (RuntimeError, ValueError):
             # Legacy mocked tests write dummy bytes instead of real MP3s.
             voice_name = ENGLISH_VOICE if language == "en" else TELUGU_VOICE
             durations.append(estimate_text_duration(text, language, voice_name))
-    return audio_paths, durations, texts
+    return audio_paths, durations, texts, timings
 
 
 @app.get("/")
@@ -312,7 +349,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                        for i, scene in enumerate(scenes, start=1)]
         profiler.record("visual_generation", time.perf_counter() - t0_vis, calls=len(image_paths))
 
-        audio_by_lang: dict[str, tuple[list[Path], list[float], list[str]]] = {}
+        audio_by_lang: dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]] = {}
         adjustment_attempts: list[dict] = []
         warnings: list[str] = []
         target_dur = request.target_duration_seconds
@@ -351,7 +388,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                         profiler=profiler,
                     )
                     scenes = _normalize_planned_scenes(expanded, request)
-                    prev_paths, prev_durs, prev_texts = audio_by_lang[ref_lang]
+                    prev_paths, prev_durs, prev_texts, prev_timings = audio_by_lang[ref_lang]
                     with _jobs_lock:
                         _jobs[job_id].update(message=f"Re-generating {ref_label} narration")
                     audio_by_lang[ref_lang] = _synthesize_language_audio(
@@ -362,6 +399,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                         previous_texts=prev_texts,
                         previous_paths=prev_paths,
                         previous_durations=prev_durs,
+                        previous_timings=prev_timings,
                         profiler=profiler,
                     )
                     adjustment_attempts[-1]["adjusted_duration_seconds"] = round(sum(audio_by_lang[ref_lang][1]), 3)
@@ -391,7 +429,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                         profiler=profiler,
                     )
                     scenes = _normalize_planned_scenes(condensed, request)
-                    prev_paths, prev_durs, prev_texts = audio_by_lang[ref_lang]
+                    prev_paths, prev_durs, prev_texts, prev_timings = audio_by_lang[ref_lang]
                     with _jobs_lock:
                         _jobs[job_id].update(message=f"Re-generating {ref_label} narration")
                     audio_by_lang[ref_lang] = _synthesize_language_audio(
@@ -402,6 +440,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                         previous_texts=prev_texts,
                         previous_paths=prev_paths,
                         previous_durations=prev_durs,
+                        previous_timings=prev_timings,
                         profiler=profiler,
                     )
                     adjustment_attempts[-1]["adjusted_duration_seconds"] = round(sum(audio_by_lang[ref_lang][1]), 3)
@@ -445,7 +484,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                         profiler=profiler,
                     )
                     scenes = _normalize_planned_scenes(adjusted_te, request)
-                    prev_paths, prev_durs, prev_texts = audio_by_lang["te"]
+                    prev_paths, prev_durs, prev_texts, prev_timings = audio_by_lang["te"]
                     audio_by_lang["te"] = _synthesize_language_audio(
                         scenes,
                         "te",
@@ -454,6 +493,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                         previous_texts=prev_texts,
                         previous_paths=prev_paths,
                         previous_durations=prev_durs,
+                        previous_timings=prev_timings,
                         profiler=profiler,
                     )
                     adjustment_attempts[-1]["adjusted_duration_seconds"] = round(sum(audio_by_lang["te"][1]), 3)
@@ -478,14 +518,26 @@ def _process_job(job_id: str, request: GenerateRequest):
                 )
 
         outputs = {}
+        captions_meta: dict[str, dict] = {}
         for language, label in languages:
             with _jobs_lock:
                 _jobs[job_id].update(message=f"Rendering {label} video")
             output_path = job_dir / f"{label}.mp4"
+            ass_path = job_dir / f"{label}.ass"
             render_scenes = _prepare_render_scenes(scenes, language)
-            audio_paths, audio_durs, _ = audio_by_lang[language]
+            audio_paths, audio_durs, _, raw_boundaries = audio_by_lang[language]
+            caption_plan = build_video_captions(render_scenes, audio_durs, raw_boundaries, language)
+            # Ensure standalone ASS artifact is always written even when render_video is mocked in tests.
+            write_bilingual_ass(render_scenes, audio_durs, ass_path, caption_plan=caption_plan)
             t0_ren = time.perf_counter()
-            actual_duration = render_video(render_scenes, audio_paths, image_paths, output_path)
+            actual_duration = _call_render_video(
+                render_scenes,
+                audio_paths,
+                image_paths,
+                output_path,
+                caption_plan=caption_plan,
+                ass_output_path=ass_path,
+            )
             profiler.record("ffmpeg_rendering", time.perf_counter() - t0_ren, calls=1)
             eval_info = duration_evaluation[label]
             outputs[label] = {
@@ -495,8 +547,26 @@ def _process_job(job_id: str, request: GenerateRequest):
                 "target_duration_seconds": target_dur,
                 "within_tolerance": eval_info["within_tolerance"],
                 "deviation_seconds": eval_info["deviation_seconds"],
+                "caption_strategy": caption_plan.strategy,
+                "caption_ass_file": ass_path.name,
+                "caption_cue_count": len(caption_plan.cues),
                 "download_url": f"/jobs/{job_id}/download/{label}.mp4",
                 "filename": f"{label}.mp4",
+            }
+            captions_meta[label] = {
+                "strategy": caption_plan.strategy,
+                "ass_file": ass_path.name,
+                "cue_count": len(caption_plan.cues),
+                "phrase_count": len(caption_plan.phrases),
+                "scenes": [
+                    {
+                        "scene_number": st.scene_number,
+                        "strategy": st.strategy,
+                        "raw_event_count": st.raw_event_count,
+                        "valid_event_count": st.valid_event_count,
+                    }
+                    for st in caption_plan.scene_timings
+                ],
             }
 
         profile_summary = profiler.to_dict()
@@ -512,6 +582,7 @@ def _process_job(job_id: str, request: GenerateRequest):
             adjustment_attempts=adjustment_attempts,
             duration_evaluation=duration_evaluation,
             performance_profile=profile_summary,
+            captions=captions_meta,
             warnings=warnings,
         )
 

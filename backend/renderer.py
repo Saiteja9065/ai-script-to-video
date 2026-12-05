@@ -2,6 +2,7 @@ import math
 import re
 import subprocess
 from pathlib import Path
+from backend.captions import VideoCaptionPlan, write_bilingual_ass
 from backend.config import (
     DEFAULT_MOTION,
     DEFAULT_TRANSITION,
@@ -195,8 +196,15 @@ def write_headline_ass(scenes: list[dict], audio_durations: list[float], ass_pat
     return True
 
 
-def render_video(scenes: list[dict], audio_paths: list[Path], image_paths: list[Path],
-                 output_path: Path) -> float:
+def render_video(
+    scenes: list[dict],
+    audio_paths: list[Path],
+    image_paths: list[Path],
+    output_path: Path,
+    *,
+    caption_plan: VideoCaptionPlan | None = None,
+    ass_output_path: Path | None = None,
+) -> float:
     if not scenes or not (len(scenes) == len(audio_paths) == len(image_paths)):
         raise ValueError("Scenes, audio and images must have matching non-zero lengths")
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,8 +244,11 @@ def render_video(scenes: list[dict], audio_paths: list[Path], image_paths: list[
         ])
         segment_paths.append(segment)
 
-    ass_path = work / f"{output_path.stem}_headlines.ass"
-    has_ass = write_headline_ass(scenes, audio_durations, ass_path)
+    ass_path = ass_output_path if ass_output_path is not None else (work / f"{output_path.stem}_headlines.ass")
+    if caption_plan is not None:
+        has_ass = write_bilingual_ass(scenes, audio_durations, ass_path, caption_plan=caption_plan)
+    else:
+        has_ass = write_headline_ass(scenes, audio_durations, ass_path)
 
     final_video_duration = sum(base_frame_counts) / VIDEO_FPS
     fade_d = min(END_FADE_DURATION, final_video_duration * 0.35)
