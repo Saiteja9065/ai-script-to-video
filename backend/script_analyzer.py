@@ -1,12 +1,25 @@
 import json
 import re
+import time
 import requests
 from backend.config import (
     DEFAULT_MOTION,
     DEFAULT_TRANSITION,
+    ENGLISH_VOICE,
     OLLAMA_BASE_URL,
+    OLLAMA_KEEP_ALIVE,
     OLLAMA_MODEL,
     OLLAMA_TIMEOUT_SECONDS,
+    TELUGU_VOICE,
+)
+from backend.duration_planner import (
+    StageProfiler,
+    compute_condense_word_budgets,
+    compute_scene_word_budgets,
+    count_words,
+    estimate_text_duration,
+    sanitize_expansion,
+    validate_telugu_scene_alignment,
 )
 
 MOTION_CYCLE = (
@@ -169,6 +182,8 @@ def _fallback_plan(script: str, max_scenes: int) -> list[dict]:
 
     return [{
         "scene_number": i + 1,
+        "source_text_en": chunk,
+        "expansion_en": "",
         "narration_en": chunk,
         "narration_te": "",
         "visual_prompt": f"Vertical cinematic illustration representing: {chunk[:220]}",
@@ -176,6 +191,8 @@ def _fallback_plan(script: str, max_scenes: int) -> list[dict]:
         "headline_te": "",
         "motion": MOTION_CYCLE[i % len(MOTION_CYCLE)],
         "transition": normalize_transition(DEFAULT_TRANSITION),
+        "estimated_duration_en": estimate_text_duration(chunk, "en", ENGLISH_VOICE),
+        "estimated_duration_te": 0.0,
     } for i, chunk in enumerate(chunks)]
 
 
@@ -217,12 +234,46 @@ def _extract_scene_items(data) -> list[dict]:
         scenes = data.get("scenes")
         if isinstance(scenes, list) and scenes:
             return [item for item in scenes if isinstance(item, dict)]
-        if any(k in data for k in ("narration_te", "telugu", "translation", "headline_te")):
+        if any(k in data for k in ("narration_te", "telugu", "translation", "headline_te", "expansion_en")):
             return [data]
     return []
 
 
-def _call_ollama_for_scenes(base_scenes: list[dict], require_telugu: bool) -> list[dict]:
+def _post_ollama(
+    prompt: str,
+    temperature: float,
+    num_predict: int,
+    profiler: StageProfiler | None = None,
+    stage: str = "ollama_call",
+) -> dict:
+    """Execute one Ollama JSON generation request with keep_alive and stage timing."""
+    t0 = time.perf_counter()
+    try:
+        response = requests.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
+            json={
+                "model": OLLAMA_MODEL,
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+                "options": {"temperature": temperature, "num_predict": num_predict},
+            },
+            timeout=OLLAMA_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        raw = response.json().get("response", "")
+        return json.loads(raw)
+    finally:
+        if profiler is not None:
+            profiler.record(stage, time.perf_counter() - t0, calls=1)
+
+
+def _call_ollama_for_scenes(
+    base_scenes: list[dict],
+    require_telugu: bool,
+    profiler: StageProfiler | None = None,
+) -> list[dict]:
     """Ask Ollama to enrich fixed deterministic scenes without altering narration_en."""
     scene_input = [
         {"scene_number": s["scene_number"], "narration_en": s["narration_en"]}
@@ -230,9 +281,9 @@ def _call_ollama_for_scenes(base_scenes: list[dict], require_telugu: bool) -> li
     ]
     telugu_rule = (
         "Translate every scene's narration_en completely into natural Telugu script in narration_te "
-        "(never empty, never English)."
+        "(never empty, never English) and provide headline_te in Telugu script."
         if require_telugu
-        else "Provide narration_te in Telugu if helpful, or empty string."
+        else "English-only mode: leave narration_te and headline_te as empty strings."
     )
     prompt = (
         f'Return JSON {{"scenes":[...]}} with {len(scene_input)} items matching scene_number in order.\n'
@@ -243,60 +294,159 @@ def _call_ollama_for_scenes(base_scenes: list[dict], require_telugu: bool) -> li
         f"Scenes: {json.dumps(scene_input, ensure_ascii=False)}"
     )
     num_predict = max(250, len(base_scenes) * 200)
-    response = requests.post(
-        f"{OLLAMA_BASE_URL}/api/generate",
-        json={
-            "model": OLLAMA_MODEL,
-            "prompt": prompt,
-            "stream": False,
-            "format": "json",
-            "options": {"temperature": 0.2, "num_predict": num_predict},
-        },
-        timeout=OLLAMA_TIMEOUT_SECONDS,
+    data = _post_ollama(
+        prompt,
+        temperature=0.2,
+        num_predict=num_predict,
+        profiler=profiler,
+        stage="ollama_scene_planning",
     )
-    response.raise_for_status()
-    raw = response.json().get("response", "")
-    data = json.loads(raw)
     returned = _extract_scene_items(data)
     if not returned:
         raise ValueError("Ollama returned an empty scene list")
     return returned
 
 
-def _translate_single_scene(scene: dict, require_telugu: bool) -> dict:
-    """Focused single-scene Ollama call used when batch JSON omits or mangles a scene."""
+def _call_ollama_for_expansion(
+    base_scenes: list[dict],
+    budgets: list[dict],
+    require_telugu: bool,
+    existing_expansions: list[str] | None = None,
+    profiler: StageProfiler | None = None,
+) -> list[dict]:
+    """Ask Ollama for meaningful per-scene English expansion (separated from Telugu translation)."""
+    scene_input = []
+    for idx, (s, b) in enumerate(zip(base_scenes, budgets)):
+        src = s.get("source_text_en") or s["narration_en"]
+        cur = s.get("narration_en") or src
+        target_words = max(14, b["additional_words"] + 2)
+        target_sentences = max(2 if target_words >= 18 else 1, min(3, round(target_words / 11)))
+        item = {
+            "scene_number": s["scene_number"],
+            "source_text_en": cur if (existing_expansions and existing_expansions[idx]) else src,
+            "new_sentences_needed": target_sentences,
+            "new_words_target": target_words,
+        }
+        scene_input.append(item)
+
+    total_add = sum(item["new_words_target"] for item in scene_input)
+    translation_note = (
+        "- Keep English wording clear and natural so a subsequent Telugu translation preserves every idea."
+        if require_telugu
+        else "- English-only mode: do not generate Telugu text."
+    )
     prompt = (
-        f"Translate scene {scene['scene_number']} into natural Telugu and describe the visual.\n"
-        "Return a JSON object with keys: scene_number, narration_te (Telugu script translation of the English text), "
+        f'Return JSON {{"scenes":[...]}} with {len(scene_input)} items matching scene_number in order.\n'
+        "Keys per item: scene_number, expansion_en, headline (2-4 English words), "
+        "visual_prompt (short scene art description without text).\n"
+        "Rules for expansion_en:\n"
+        "- Write new_sentences_needed complete, original English sentences (about new_words_target words) that naturally follow source_text_en.\n"
+        "- Start with a fresh subject or perspective; NEVER start with or repeat the words of source_text_en.\n"
+        "- Do NOT invent statistics, percentages, years, dollar amounts, or unsupported facts.\n"
+        "- Keep the original narrative tone and scene meaning.\n"
+        f"{translation_note}\n"
+        f"Scenes: {json.dumps(scene_input, ensure_ascii=False)}"
+    )
+    num_predict = min(1100, max(350, len(base_scenes) * 120 + int(total_add * 3)))
+    data = _post_ollama(
+        prompt,
+        temperature=0.3,
+        num_predict=num_predict,
+        profiler=profiler,
+        stage="english_expansion",
+    )
+    returned = _extract_scene_items(data)
+    if not returned:
+        raise ValueError("Ollama returned an empty expansion scene list")
+    return returned
+
+
+def _translate_scenes_batch(
+    scenes: list[dict],
+    profiler: StageProfiler | None = None,
+    concise_mode: bool = False,
+) -> list[dict]:
+    """Dedicated Telugu translation stage translating final English narration per scene."""
+    if not scenes:
+        return scenes
+    scene_input = [
+        {"scene_number": s["scene_number"], "narration_en": s["narration_en"]}
+        for s in scenes
+    ]
+    style_note = (
+        "Keep every sentence's meaning intact while phrasing the Telugu concisely and naturally (avoid wordy repetition)."
+        if concise_mode
+        else "Translate EVERY sentence of narration_en completely and naturally into Telugu script (do not omit expanded sentences)."
+    )
+    prompt = (
+        f'Translate all {len(scene_input)} scenes into Telugu. Return JSON {{"scenes":[...]}} matching scene_number in order.\n'
+        "Keys per item: scene_number, narration_te (complete Telugu script translation), headline_te (2-4 Telugu words in Telugu script).\n"
+        f"Rule: {style_note}\n"
+        f"Scenes: {json.dumps(scene_input, ensure_ascii=False)}"
+    )
+    total_en_words = sum(count_words(s.get("narration_en", "")) for s in scenes)
+    num_predict = min(2600, max(550, total_en_words * 13))
+    data = _post_ollama(
+        prompt,
+        temperature=0.2,
+        num_predict=num_predict,
+        profiler=profiler,
+        stage="telugu_translation",
+    )
+    returned = _extract_scene_items(data)
+    if not returned:
+        return scenes
+    return _merge_ollama_enrichment(scenes, returned, allow_expansion=False)
+
+
+def _translate_single_scene(
+    scene: dict,
+    require_telugu: bool,
+    profiler: StageProfiler | None = None,
+    stage: str = "translation_repair",
+) -> dict:
+    """Focused single-scene Ollama call used when batch translation omits or shortens a scene."""
+    prompt = (
+        f"Translate EVERY sentence of scene {scene['scene_number']} into complete, natural Telugu script.\n"
+        "Return a JSON object with keys: scene_number, narration_te (complete Telugu script translation of ALL English sentences), "
         "headline (2-4 English words), headline_te (2-4 Telugu words), visual_prompt (short visual scene description).\n"
         f"English narration: {json.dumps(scene['narration_en'], ensure_ascii=False)}"
     )
-    response = requests.post(
-        f"{OLLAMA_BASE_URL}/api/generate",
-        json={
-            "model": OLLAMA_MODEL,
-            "prompt": prompt,
-            "stream": False,
-            "format": "json",
-            "options": {"temperature": 0.2, "num_predict": 240},
-        },
-        timeout=OLLAMA_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    raw = response.json().get("response", "")
-    data = json.loads(raw)
-    items = _extract_scene_items(data)
-    if not items:
-        raise ValueError(f"Ollama returned empty data for scene {scene['scene_number']}")
-    merged = _merge_ollama_enrichment([scene], items)
-    result = merged[0]
-    if require_telugu and not is_valid_telugu_translation(result["narration_te"], result["narration_en"]):
-        raise ValueError(f"Invalid Telugu translation for scene {scene['scene_number']}: {result['narration_te']!r}")
-    return result
+    num_predict = min(1200, max(480, count_words(scene["narration_en"]) * 14))
+    last_err: Exception | None = None
+    for _ in range(2):
+        try:
+            data = _post_ollama(
+                prompt,
+                temperature=0.2,
+                num_predict=num_predict,
+                profiler=profiler,
+                stage=stage,
+            )
+            items = _extract_scene_items(data)
+            if not items:
+                raise ValueError(f"Ollama returned empty data for scene {scene['scene_number']}")
+            merged = _merge_ollama_enrichment([scene], items, allow_expansion=False)
+            result = merged[0]
+            if require_telugu:
+                ok, reason = validate_telugu_scene_alignment(result["narration_en"], result["narration_te"])
+                if not is_valid_telugu_translation(result["narration_te"], result["narration_en"]):
+                    raise ValueError(
+                        f"Invalid Telugu translation for scene {scene['scene_number']} ({reason}): {result['narration_te']!r}"
+                    )
+            return result
+        except json.JSONDecodeError as exc:
+            last_err = exc
+            continue
+    raise last_err or ValueError(f"Translation failed for scene {scene['scene_number']}")
 
 
-def _merge_ollama_enrichment(base_scenes: list[dict], returned: list[dict]) -> list[dict]:
-    """Merge Ollama enrichment onto deterministic base_scenes while keeping original narration_en."""
+def _merge_ollama_enrichment(
+    base_scenes: list[dict],
+    returned: list[dict],
+    allow_expansion: bool = False,
+) -> list[dict]:
+    """Merge Ollama enrichment onto deterministic base_scenes while keeping source_text_en verbatim."""
     by_num: dict[int, dict] = {}
     for pos, item in enumerate(returned):
         if not isinstance(item, dict):
@@ -320,7 +470,20 @@ def _merge_ollama_enrichment(base_scenes: list[dict], returned: list[dict]) -> l
                 raw = returned[pos]
         raw = raw or {}
 
-        en = base["narration_en"]
+        source_en = base.get("source_text_en") or base["narration_en"]
+        prior_expansion = base.get("expansion_en", "")
+        if allow_expansion:
+            new_part = sanitize_expansion(
+                source_en,
+                str(raw.get("expansion_en") or "").strip(),
+                existing_expansion_en=prior_expansion,
+            )
+            expansion_en = f"{prior_expansion} {new_part}".strip() if prior_expansion else new_part
+            en = f"{source_en} {expansion_en}".strip()
+        else:
+            expansion_en = prior_expansion
+            en = base["narration_en"]
+
         te = str(raw.get("narration_te") or raw.get("telugu") or raw.get("translation") or "").strip()
         raw_headline_en = str(raw.get("headline") or "").strip()
         raw_headline_te = str(raw.get("headline_te") or "").strip()
@@ -346,38 +509,111 @@ def _merge_ollama_enrichment(base_scenes: list[dict], returned: list[dict]) -> l
 
         merged.append({
             "scene_number": num,
+            "source_text_en": source_en,
+            "expansion_en": expansion_en,
             "narration_en": en,
             "narration_te": te,
             "visual_prompt": raw_vp,
             "headline": headline_en,
             "headline_te": headline_te,
-            "motion": normalize_motion(raw.get("motion"), num),
-            "transition": normalize_transition(raw.get("transition")),
+            "motion": normalize_motion(raw.get("motion") or base.get("motion"), num),
+            "transition": normalize_transition(raw.get("transition") or base.get("transition")),
+            "estimated_duration_en": estimate_text_duration(en, "en", ENGLISH_VOICE),
+            "estimated_duration_te": estimate_text_duration(te, "te", TELUGU_VOICE) if te else 0.0,
         })
     return merged
 
 
-def analyze_script(script: str, max_scenes: int = 6, require_telugu: bool = True) -> list[dict]:
+def _ensure_complete_telugu(
+    merged: list[dict],
+    require_telugu: bool,
+    profiler: StageProfiler | None = None,
+) -> list[dict]:
+    """Translate any missing scenes in one batch and repair misaligned scenes individually."""
+    if not require_telugu:
+        return merged
+
+    out = list(merged)
+    pending_indices = [
+        i
+        for i, scene in enumerate(out)
+        if not validate_telugu_scene_alignment(scene.get("narration_en", ""), scene.get("narration_te", ""))[0]
+    ]
+    if pending_indices:
+        try:
+            batch_subset = [out[i] for i in pending_indices]
+            translated_subset = _translate_scenes_batch(batch_subset, profiler=profiler)
+            for idx, translated_scene in zip(pending_indices, translated_subset):
+                if is_valid_telugu_translation(translated_scene["narration_te"], translated_scene["narration_en"]):
+                    out[idx] = translated_scene
+        except Exception as exc:
+            print(f"Batch Telugu translation fallback triggered: {exc}")
+
+    for i, scene in enumerate(out):
+        ok, reason = validate_telugu_scene_alignment(scene.get("narration_en", ""), scene.get("narration_te", ""))
+        if not ok:
+            try:
+                repaired = _translate_single_scene(
+                    scene,
+                    require_telugu=True,
+                    profiler=profiler,
+                    stage="translation_repair",
+                )
+                prev_words = count_words(scene.get("narration_te", ""))
+                if not is_valid_telugu_translation(scene["narration_te"], scene["narration_en"]) or count_words(repaired["narration_te"]) >= prev_words:
+                    out[i] = repaired
+            except Exception as exc:
+                print(f"Per-scene Telugu translation failed for scene {scene['scene_number']} ({reason}): {exc}")
+                if not is_valid_telugu_translation(scene["narration_te"], scene["narration_en"]):
+                    break
+    return out
+
+
+def analyze_script(
+    script: str,
+    max_scenes: int = 6,
+    require_telugu: bool = True,
+    duration_mode: str = "preserve_script",
+    target_duration_seconds: int | None = 60,
+    profiler: StageProfiler | None = None,
+) -> list[dict]:
+    t0_plan = time.perf_counter()
     base_scenes = _fallback_plan(script, max_scenes)
+    if profiler is not None:
+        profiler.record("ollama_scene_planning", time.perf_counter() - t0_plan, calls=0)
+
     merged: list[dict] = list(base_scenes)
     batch_error: Exception | None = None
 
+    wants_expansion = duration_mode == "expand_to_target" and bool(target_duration_seconds)
+    budgets = (
+        compute_scene_word_budgets(base_scenes, int(target_duration_seconds or 60), ENGLISH_VOICE)
+        if wants_expansion
+        else []
+    )
+    needs_words = wants_expansion and sum(b["additional_words"] for b in budgets) > 0
+
     try:
-        returned = _call_ollama_for_scenes(base_scenes, require_telugu=require_telugu)
-        merged = _merge_ollama_enrichment(base_scenes, returned)
+        if needs_words:
+            returned = _call_ollama_for_expansion(
+                base_scenes,
+                budgets,
+                require_telugu=require_telugu,
+                profiler=profiler,
+            )
+            merged = _merge_ollama_enrichment(base_scenes, returned, allow_expansion=True)
+        else:
+            returned = _call_ollama_for_scenes(
+                base_scenes,
+                require_telugu=require_telugu,
+                profiler=profiler,
+            )
+            merged = _merge_ollama_enrichment(base_scenes, returned, allow_expansion=False)
     except Exception as exc:
         batch_error = exc
         print(f"Batch scene analysis incomplete; attempting per-scene fallback: {exc}")
 
-    if require_telugu:
-        for i, scene in enumerate(merged):
-            if not is_valid_telugu_translation(scene["narration_te"], scene["narration_en"]):
-                try:
-                    merged[i] = _translate_single_scene(base_scenes[i], require_telugu=True)
-                except Exception as exc:
-                    print(f"Per-scene Telugu translation failed for scene {scene['scene_number']}: {exc}")
-                    break
-
+    merged = _ensure_complete_telugu(merged, require_telugu=require_telugu, profiler=profiler)
     merged = deduplicate_telugu_headlines(merged)
     if not require_telugu or all(
         is_valid_telugu_translation(s["narration_te"], s["narration_en"]) for s in merged
@@ -391,3 +627,177 @@ def analyze_script(script: str, max_scenes: int = 6, require_telugu: bool = True
         "for every scene; no Telugu audio was generated. "
         f"English fallback plan contains {len(base_scenes)} scene(s)."
     )
+
+
+def expand_scenes_further(
+    scenes: list[dict],
+    target_duration_seconds: int,
+    actual_en_duration: float,
+    require_telugu: bool = True,
+    profiler: StageProfiler | None = None,
+) -> list[dict]:
+    """Perform at most one closed-loop expansion pass calibrated from measured audio speed."""
+    total_words = sum(count_words(s.get("narration_en", "")) for s in scenes)
+    observed_wps = total_words / max(0.5, actual_en_duration) if actual_en_duration > 0 else None
+    budgets = compute_scene_word_budgets(
+        scenes,
+        target_duration_seconds,
+        ENGLISH_VOICE,
+        observed_wps=observed_wps,
+    )
+    if sum(b["additional_words"] for b in budgets) <= 0:
+        return scenes
+
+    existing_expansions = [str(s.get("expansion_en") or "") for s in scenes]
+    returned = _call_ollama_for_expansion(
+        scenes,
+        budgets,
+        require_telugu=require_telugu,
+        existing_expansions=existing_expansions,
+        profiler=profiler,
+    )
+    expanded = _merge_ollama_enrichment(scenes, returned, allow_expansion=True)
+    # Force re-translation for scenes whose English narration actually grew.
+    for idx, (old_s, new_s) in enumerate(zip(scenes, expanded)):
+        if new_s["narration_en"] != old_s.get("narration_en"):
+            if new_s.get("narration_te") == old_s.get("narration_te"):
+                expanded[idx]["narration_te"] = ""
+    expanded = _ensure_complete_telugu(expanded, require_telugu=require_telugu, profiler=profiler)
+    expanded = deduplicate_telugu_headlines(expanded)
+    if require_telugu and any(
+        not is_valid_telugu_translation(s["narration_te"], s["narration_en"]) for s in expanded
+    ):
+        raise ScenePlanningWarning(
+            "Telugu translation is unavailable after expansion pass."
+        )
+    return expanded
+
+
+def _call_ollama_for_condense(
+    scenes_to_condense: list[tuple[dict, int]],
+    profiler: StageProfiler | None = None,
+) -> list[dict]:
+    """Ask Ollama to tighten ONLY expansion_en without altering source_text_en."""
+    scene_input = [
+        {
+            "scene_number": s["scene_number"],
+            "source_text_en": s["source_text_en"],
+            "current_expansion_en": s["expansion_en"],
+            "target_expansion_words": max(6, target_w),
+        }
+        for s, target_w in scenes_to_condense
+    ]
+    prompt = (
+        f'Return JSON {{"scenes":[...]}} with {len(scene_input)} items matching scene_number.\n'
+        "Keys per item: scene_number, expansion_en (tighter English continuation of source_text_en around target_expansion_words words).\n"
+        "Rules:\n"
+        "- Preserve the scene's meaning without repeating source_text_en.\n"
+        "- Do not invent numbers or facts.\n"
+        f"Scenes: {json.dumps(scene_input, ensure_ascii=False)}"
+    )
+    data = _post_ollama(
+        prompt,
+        temperature=0.2,
+        num_predict=min(900, max(260, len(scene_input) * 140)),
+        profiler=profiler,
+        stage="english_expansion",
+    )
+    return _extract_scene_items(data)
+
+
+def condense_expansion_scenes(
+    scenes: list[dict],
+    target_duration_seconds: int,
+    actual_en_duration: float,
+    require_telugu: bool = True,
+    profiler: StageProfiler | None = None,
+) -> list[dict]:
+    """Tighten generated expansion_en (never source_text_en) when English overshoots target."""
+    if not any(str(s.get("expansion_en") or "").strip() for s in scenes):
+        return scenes
+
+    budgets = compute_condense_word_budgets(
+        scenes,
+        target_duration_seconds,
+        actual_en_duration,
+        ENGLISH_VOICE,
+    )
+    updated: list[dict] = []
+    llm_needed: list[tuple[dict, int]] = []
+
+    for scene, budget in zip(scenes, budgets):
+        copy = dict(scene)
+        src = str(copy.get("source_text_en") or copy.get("narration_en") or "").strip()
+        exp = str(copy.get("expansion_en") or "").strip()
+        target_exp_w = budget["target_expansion_words"]
+        if not exp or count_words(exp) <= target_exp_w:
+            updated.append(copy)
+            continue
+
+        # Step 1: Try deterministic trimming of trailing expansion sentences (zero LLM cost).
+        exp_sentences = split_sentences(exp)
+        if len(exp_sentences) > 1:
+            kept: list[str] = []
+            for sent in exp_sentences:
+                cand = " ".join([*kept, sent])
+                if target_exp_w == 0:
+                    break
+                if count_words(cand) <= target_exp_w or not kept:
+                    kept.append(sent)
+                else:
+                    break
+            trimmed_exp = " ".join(kept).strip()
+            copy["expansion_en"] = trimmed_exp
+            copy["narration_en"] = f"{src} {trimmed_exp}".strip()
+            copy["estimated_duration_en"] = estimate_text_duration(copy["narration_en"], "en", ENGLISH_VOICE)
+            if copy["narration_en"] != scene.get("narration_en"):
+                copy["narration_te"] = ""
+            updated.append(copy)
+            continue
+
+        if target_exp_w == 0:
+            copy["expansion_en"] = ""
+            copy["narration_en"] = src
+            copy["estimated_duration_en"] = estimate_text_duration(src, "en", ENGLISH_VOICE)
+            if copy["narration_en"] != scene.get("narration_en"):
+                copy["narration_te"] = ""
+            updated.append(copy)
+        else:
+            updated.append(copy)
+            llm_needed.append((copy, target_exp_w))
+
+    if llm_needed:
+        try:
+            condensed_items = _call_ollama_for_condense(llm_needed, profiler=profiler)
+            by_num = {int(it["scene_number"]): it for it in condensed_items if isinstance(it, dict) and "scene_number" in it}
+            for idx, copy in enumerate(updated):
+                num = copy["scene_number"]
+                if num in by_num:
+                    src = copy["source_text_en"]
+                    new_exp = sanitize_expansion(src, str(by_num[num].get("expansion_en") or "").strip())
+                    if new_exp and count_words(new_exp) < count_words(copy["expansion_en"]):
+                        copy["expansion_en"] = new_exp
+                        copy["narration_en"] = f"{src} {new_exp}".strip()
+                        copy["estimated_duration_en"] = estimate_text_duration(copy["narration_en"], "en", ENGLISH_VOICE)
+                        copy["narration_te"] = ""
+                        updated[idx] = copy
+        except Exception as exc:
+            print(f"Expansion condense pass failed; keeping current expansion: {exc}")
+
+    if require_telugu:
+        updated = _ensure_complete_telugu(updated, require_telugu=True, profiler=profiler)
+        updated = deduplicate_telugu_headlines(updated)
+    return updated
+
+
+def adjust_telugu_concise(
+    scenes: list[dict],
+    profiler: StageProfiler | None = None,
+) -> list[dict]:
+    """Tighten verbose Telugu phrasing while keeping full English meaning aligned."""
+    if not scenes:
+        return scenes
+    adjusted = _translate_scenes_batch(scenes, profiler=profiler, concise_mode=True)
+    adjusted = _ensure_complete_telugu(adjusted, require_telugu=True, profiler=profiler)
+    adjusted = deduplicate_telugu_headlines(adjusted)
+    return adjusted

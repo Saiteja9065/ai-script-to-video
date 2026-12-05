@@ -19,6 +19,11 @@ def _clear_active_job():
     st.session_state["active_job"] = None
 
 
+DURATION_MODE_LABELS = {
+    "expand_to_target": "Expand to target",
+    "preserve_script": "Preserve script",
+}
+
 with st.form("generate_form"):
     title = st.text_input("Video title", "My AI Video")
     script = st.text_area("Enter your script", height=240,
@@ -29,7 +34,29 @@ with st.form("generate_form"):
     with col2:
         telugu = st.checkbox("Generate Telugu", value=True)
     max_scenes = st.slider("Maximum scenes", 1, 12, 6)
-    target_duration = st.number_input("Target duration (seconds)", 15, 180, 60)
+    dur_col1, dur_col2 = st.columns(2)
+    with dur_col1:
+        duration_mode_raw = st.segmented_control(
+            "Duration mode",
+            options=["expand_to_target", "preserve_script"],
+            default="expand_to_target",
+            format_func=lambda m: DURATION_MODE_LABELS[m],
+            key="duration_mode_selector",
+        )
+    with dur_col2:
+        target_duration_raw = st.segmented_control(
+            "Target duration",
+            options=[30, 45, 60, 90],
+            default=60,
+            format_func=lambda s: f"{s}s",
+            key="target_duration_selector",
+        )
+    duration_mode = duration_mode_raw or "expand_to_target"
+    target_duration = target_duration_raw or 60
+    st.caption(
+        "**Expand to target** keeps every original sentence verbatim and adds meaningful story elaboration toward the target length. "
+        "**Preserve script** narrates only your exact original sentences."
+    )
     with st.expander("Animation & transition options"):
         motion_choice = st.selectbox(
             "Camera motion preset",
@@ -53,7 +80,9 @@ if submitted:
             payload = {
                 "script": script, "title": title, "generate_english": english,
                 "generate_telugu": telugu, "max_scenes": max_scenes,
-                "target_duration_seconds": int(target_duration), "aspect_ratio": "9:16",
+                "target_duration_seconds": int(target_duration),
+                "duration_mode": duration_mode,
+                "aspect_ratio": "9:16",
                 "transition": transition_choice,
             }
             if motion_choice != "Auto (varied)":
@@ -77,6 +106,9 @@ if submitted:
                         "job_id": job_id,
                         "status": job["status"],
                         "message": job.get("message", ""),
+                        "target_duration_seconds": job.get("target_duration_seconds", int(target_duration)),
+                        "duration_mode": job.get("duration_mode", duration_mode),
+                        "duration_evaluation": dict(job.get("duration_evaluation", {})),
                         "outputs": dict(job.get("outputs", {})),
                         "output_details": dict(job.get("output_details", {})),
                         "warnings": list(job.get("warnings", [])),
@@ -90,6 +122,9 @@ if submitted:
                         "job_id": job_id,
                         "status": job["status"],
                         "message": job.get("message", ""),
+                        "target_duration_seconds": int(target_duration),
+                        "duration_mode": duration_mode,
+                        "duration_evaluation": {},
                         "outputs": {},
                         "output_details": {},
                         "warnings": list(job.get("warnings", [])),
@@ -107,7 +142,14 @@ if active_job:
     with st.container(border=True):
         job_id = active_job["job_id"]
         st.subheader("Generated videos")
-        st.caption(f"Job ID: `{job_id}`")
+        target_label = active_job.get("target_duration_seconds")
+        mode_label = DURATION_MODE_LABELS.get(active_job.get("duration_mode", ""), active_job.get("duration_mode", ""))
+        meta_parts = [f"Job ID: `{job_id}`"]
+        if mode_label:
+            meta_parts.append(f"Mode: **{mode_label}**")
+        if target_label:
+            meta_parts.append(f"Target: **{target_label}s**")
+        st.caption(" · ".join(meta_parts))
 
         error_msg = active_job.get("error") or "Generation failed"
         for warning in active_job.get("warnings", []):
@@ -125,7 +167,12 @@ if active_job:
                     with col:
                         duration = item.get("duration_seconds")
                         if duration is not None:
-                            st.caption(f"{language.title()} duration: {duration:.2f} seconds")
+                            eval_info = active_job.get("duration_evaluation", {}).get(language, {})
+                            if target_label and eval_info:
+                                status_tag = "within target" if eval_info.get("within_tolerance") else "outside tolerance"
+                                st.caption(f"{language.title()} duration: {duration:.2f}s (target {target_label}s, {status_tag})")
+                            else:
+                                st.caption(f"{language.title()} duration: {duration:.2f} seconds")
                         st.download_button(
                             f"Download {language.title()} video",
                             data=item["data"],

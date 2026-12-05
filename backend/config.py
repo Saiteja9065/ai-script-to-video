@@ -12,6 +12,7 @@ ASSETS_DIR = STORAGE_DIR / "assets"
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180"))
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "10m")
 
 ENGLISH_VOICE = os.getenv("ENGLISH_VOICE", "en-IN-NeerjaNeural")
 TELUGU_VOICE = os.getenv("TELUGU_VOICE", "te-IN-ShrutiNeural")
@@ -21,6 +22,12 @@ FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")
 VIDEO_WIDTH = int(os.getenv("VIDEO_WIDTH", "1080"))
 VIDEO_HEIGHT = int(os.getenv("VIDEO_HEIGHT", "1920"))
 VIDEO_FPS = int(os.getenv("VIDEO_FPS", "30"))
+
+TARGET_DURATION_OPTIONS = (30, 45, 60, 90)
+DEFAULT_DURATION_MODE = os.getenv("DEFAULT_DURATION_MODE", "preserve_script")
+DURATION_TOLERANCE_RATIO = float(os.getenv("DURATION_TOLERANCE_RATIO", "0.10"))
+MAX_EXPANSION_PASSES = int(os.getenv("MAX_EXPANSION_PASSES", "1"))
+MAX_TELUGU_ADJUSTMENT_PASSES = int(os.getenv("MAX_TELUGU_ADJUSTMENT_PASSES", "1"))
 
 DEFAULT_MOTION = os.getenv("DEFAULT_MOTION", "ken_burns")
 DEFAULT_TRANSITION = os.getenv("DEFAULT_TRANSITION", "fade")

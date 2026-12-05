@@ -1,5 +1,8 @@
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel, Field
+
+DurationMode = Literal["preserve_script", "expand_to_target"]
+
 
 class GenerateRequest(BaseModel):
     script: str = Field(min_length=10, description="Narration or story script")
@@ -9,6 +12,10 @@ class GenerateRequest(BaseModel):
     use_ai_images: bool = False  # Reserved for a future image-provider adapter
     max_scenes: int = Field(default=6, ge=1, le=12)
     target_duration_seconds: Optional[int] = Field(default=60, ge=15, le=180)
+    duration_mode: DurationMode = Field(
+        default="preserve_script",
+        description="preserve_script keeps exact original sentences; expand_to_target adds meaningful elaboration",
+    )
     aspect_ratio: str = "9:16"
     transition: Optional[str] = None
     motion: Optional[str] = None
