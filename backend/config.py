@@ -13,6 +13,7 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180"))
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "10m")
+TELUGU_TRANSLATION_BATCH_SIZE = max(1, int(os.getenv("TELUGU_TRANSLATION_BATCH_SIZE", "1")))
 
 ENGLISH_VOICE = os.getenv("ENGLISH_VOICE", "en-IN-NeerjaNeural")
 TELUGU_VOICE = os.getenv("TELUGU_VOICE", "te-IN-ShrutiNeural")
