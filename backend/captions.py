@@ -8,7 +8,24 @@ from pathlib import Path
 import re
 from typing import Literal
 
-from backend.config import FONT_EN, FONT_TE, VIDEO_HEIGHT, VIDEO_WIDTH
+from PIL import ImageFont
+
+from backend.config import (
+    FONT_EN,
+    FONT_EN_BOLD_FILE,
+    FONT_EN_FILE,
+    FONT_TE,
+    FONT_TE_FILE,
+    HEADLINE_MARGIN_X,
+    HEADLINE_MAX_FONT_SIZE_EN,
+    HEADLINE_MAX_FONT_SIZE_TE,
+    HEADLINE_MAX_LINES,
+    HEADLINE_MAX_WIDTH_PX,
+    HEADLINE_MIN_FONT_SIZE,
+    HEADLINE_OUTLINE_PX,
+    VIDEO_HEIGHT,
+    VIDEO_WIDTH,
+)
 
 # Edge TTS WordBoundary offset/duration ticks are measured in 100-nanosecond units.
 TICKS_PER_SECOND = 10_000_000
@@ -101,6 +118,79 @@ def escape_ass_text(text: str) -> str:
     """Escape ASS override control characters while keeping Unicode script intact."""
     cleaned = str(text or "").replace("\\", "\\\\").replace("{", r"\{").replace("}", r"\}")
     return cleaned.replace("\r\n", "\n").replace("\n", r"\N").strip()
+
+
+def _load_headline_font(is_telugu: bool, font_size: int, font_path: str | None = None):
+    candidates = (
+        [font_path]
+        if font_path
+        else ([FONT_TE_FILE] if is_telugu else [FONT_EN_BOLD_FILE, FONT_EN_FILE])
+    )
+    for path in candidates:
+        if not path:
+            continue
+        for idx in ((1, 0) if is_telugu else (0,)):
+            try:
+                return ImageFont.truetype(path, font_size, index=idx)
+            except OSError:
+                continue
+    return None
+
+
+def measure_text_width_px(text: str, font_size: int, *, is_telugu: bool, font_path: str | None = None) -> float:
+    """Measure approximate rendered pixel width using Pillow FreeType metrics (with bold/shaping margin)."""
+    clean = str(text or "").strip()
+    if not clean:
+        return 0.0
+    font = _load_headline_font(is_telugu, font_size, font_path=font_path)
+    if font is not None:
+        # 1.06 safety margin accounts for HarfBuzz bold ligature/conjunct width in libass.
+        factor = 1.06 if is_telugu else 1.02
+        return float(font.getlength(clean)) * factor
+    avg_glyph_ratio = 0.68 if is_telugu else 0.56
+    return len(clean) * font_size * avg_glyph_ratio
+
+
+def fit_headline_layout(
+    text: str,
+    *,
+    is_telugu: bool,
+    max_width_px: int = HEADLINE_MAX_WIDTH_PX,
+    min_font: int = HEADLINE_MIN_FONT_SIZE,
+    max_font: int | None = None,
+    max_lines: int = HEADLINE_MAX_LINES,
+    font_path: str | None = None,
+) -> tuple[str, int] | None:
+    """Fit a headline onto <= max_lines within safe horizontal width; return None if it cannot fit."""
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return None
+    words = clean.split(" ")
+    upper_font = max_font if max_font is not None else (
+        HEADLINE_MAX_FONT_SIZE_TE if is_telugu else HEADLINE_MAX_FONT_SIZE_EN
+    )
+    lower_font = min(upper_font, min_font)
+
+    for size in range(upper_font, lower_font - 1, -2):
+        single_w = measure_text_width_px(clean, size, is_telugu=is_telugu, font_path=font_path)
+        if single_w <= max_width_px:
+            return escape_ass_text(clean), size
+
+        if max_lines >= 2 and len(words) >= 2:
+            best_split: tuple[float, str, str] | None = None
+            for split_idx in range(1, len(words)):
+                line1 = " ".join(words[:split_idx])
+                line2 = " ".join(words[split_idx:])
+                w1 = measure_text_width_px(line1, size, is_telugu=is_telugu, font_path=font_path)
+                w2 = measure_text_width_px(line2, size, is_telugu=is_telugu, font_path=font_path)
+                if w1 <= max_width_px and w2 <= max_width_px:
+                    score = max(w1, w2) + abs(w1 - w2) * 0.15
+                    if best_split is None or score < best_split[0]:
+                        best_split = (score, line1, line2)
+            if best_split is not None:
+                return f"{escape_ass_text(best_split[1])}\\N{escape_ass_text(best_split[2])}", size
+
+    return None
 
 
 def _ticks_to_seconds(ticks: object) -> float | None:
@@ -494,17 +584,25 @@ def write_bilingual_ass(
     events: list[str] = []
     cursor = 0.0
     for scene, dur in zip(scenes, audio_durations):
-        headline = str(scene.get("_render_headline") or scene.get("headline") or "").strip()
+        if "_render_headline" in scene:
+            headline = str(scene.get("_render_headline") or "").strip()
+        else:
+            headline = str(scene.get("headline") or "").strip()
         lang = str(scene.get("_render_language") or "").strip().lower()
         if headline:
             is_te = lang == "te" or bool(_TELUGU_RE.search(headline))
-            style = "HeadlineTE" if is_te else "HeadlineEN"
-            start_s = cursor
-            end_s = cursor + max(0.2, dur)
-            events.append(
-                f"Dialogue: 0,{format_ass_time(start_s)},{format_ass_time(end_s)},{style},,0,0,0,,"
-                f"{{\\fad(220,220)}}{escape_ass_text(headline)}"
-            )
+            default_size = HEADLINE_MAX_FONT_SIZE_TE if is_te else HEADLINE_MAX_FONT_SIZE_EN
+            fitted = fit_headline_layout(headline, is_telugu=is_te, max_font=default_size)
+            if fitted is not None:
+                fitted_text, fitted_size = fitted
+                style = "HeadlineTE" if is_te else "HeadlineEN"
+                start_s = cursor
+                end_s = cursor + max(0.2, dur)
+                fs_override = f"\\fs{fitted_size}" if fitted_size < default_size else ""
+                events.append(
+                    f"Dialogue: 0,{format_ass_time(start_s)},{format_ass_time(end_s)},{style},,0,0,0,,"
+                    f"{{\\fad(220,220){fs_override}}}{fitted_text}"
+                )
         cursor += dur
 
     if caption_plan is not None:
@@ -533,8 +631,8 @@ def write_bilingual_ass(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: HeadlineEN,{FONT_EN},62,&H00FFFFFF,&H000000FF,&H00000000,&H99080F1E,-1,0,0,0,100,100,0,0,3,22,0,2,90,90,240,1\n"
-        f"Style: HeadlineTE,{FONT_TE},60,&H00FFFFFF,&H000000FF,&H00000000,&H99080F1E,-1,0,0,0,100,100,0,0,3,22,0,2,90,90,240,1\n"
+        f"Style: HeadlineEN,{FONT_EN},{HEADLINE_MAX_FONT_SIZE_EN},&H00FFFFFF,&H000000FF,&H00000000,&H99080F1E,-1,0,0,0,100,100,0,0,3,{HEADLINE_OUTLINE_PX},0,2,{HEADLINE_MARGIN_X},{HEADLINE_MARGIN_X},240,1\n"
+        f"Style: HeadlineTE,{FONT_TE},{HEADLINE_MAX_FONT_SIZE_TE},&H00FFFFFF,&H000000FF,&H00000000,&H99080F1E,-1,0,0,0,100,100,0,0,3,{HEADLINE_OUTLINE_PX},0,2,{HEADLINE_MARGIN_X},{HEADLINE_MARGIN_X},240,1\n"
         f"Style: CaptionEN,{FONT_EN},64,&H0000EAFF,&H00FFFFFF,&H00121212,&HB0060B16,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,450,1\n"
         f"Style: CaptionTE,{FONT_TE},62,&H0000EAFF,&H00FFFFFF,&H00121212,&HB0060B16,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,450,1\n\n"
         "[Events]\n"

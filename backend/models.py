@@ -19,6 +19,14 @@ class GenerateRequest(BaseModel):
     aspect_ratio: str = "9:16"
     transition: Optional[str] = None
     motion: Optional[str] = None
+    approved_telugu: Optional[dict[int, str] | list[str]] = Field(
+        default=None,
+        description="Optional manually approved Telugu narration keyed by 1-based scene number or ordered list.",
+    )
+    approved_headlines_te: Optional[dict[int, str] | list[str]] = Field(
+        default=None,
+        description="Optional manually approved Telugu scene headlines keyed by 1-based scene number or ordered list.",
+    )
 
 class JobStatus(BaseModel):
     job_id: str

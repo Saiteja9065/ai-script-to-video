@@ -2,7 +2,7 @@ import math
 import re
 import subprocess
 from pathlib import Path
-from backend.captions import VideoCaptionPlan, write_bilingual_ass
+from backend.captions import VideoCaptionPlan, fit_headline_layout, write_bilingual_ass
 from backend.config import (
     DEFAULT_MOTION,
     DEFAULT_TRANSITION,
@@ -11,6 +11,10 @@ from backend.config import (
     FFPROBE_BINARY,
     FONT_EN,
     FONT_TE,
+    HEADLINE_MARGIN_X,
+    HEADLINE_MAX_FONT_SIZE_EN,
+    HEADLINE_MAX_FONT_SIZE_TE,
+    HEADLINE_OUTLINE_PX,
     TRANSITION_DURATION,
     VIDEO_FPS,
     VIDEO_HEIGHT,
@@ -158,18 +162,26 @@ def write_headline_ass(scenes: list[dict], audio_durations: list[float], ass_pat
     has_telugu = False
     cursor = 0.0
     for scene, dur in zip(scenes, audio_durations):
-        headline = str(scene.get("_render_headline") or scene.get("headline") or "").strip()
+        if "_render_headline" in scene:
+            headline = str(scene.get("_render_headline") or "").strip()
+        else:
+            headline = str(scene.get("headline") or "").strip()
         lang = str(scene.get("_render_language") or "").strip().lower()
         if headline:
             is_te = lang == "te" or bool(_TELUGU_RE.search(headline))
             has_telugu = has_telugu or is_te
-            style = "HeadlineTE" if is_te else "HeadlineEN"
-            start_s = cursor
-            end_s = cursor + max(0.2, dur)
-            events.append(
-                f"Dialogue: 0,{_format_ass_time(start_s)},{_format_ass_time(end_s)},{style},,0,0,0,,"
-                f"{{\\fad(220,220)}}{_escape_ass_text(headline)}"
-            )
+            default_size = HEADLINE_MAX_FONT_SIZE_TE if is_te else HEADLINE_MAX_FONT_SIZE_EN
+            fitted = fit_headline_layout(headline, is_telugu=is_te, max_font=default_size)
+            if fitted is not None:
+                fitted_text, fitted_size = fitted
+                style = "HeadlineTE" if is_te else "HeadlineEN"
+                start_s = cursor
+                end_s = cursor + max(0.2, dur)
+                fs_override = f"\\fs{fitted_size}" if fitted_size < default_size else ""
+                events.append(
+                    f"Dialogue: 0,{_format_ass_time(start_s)},{_format_ass_time(end_s)},{style},,0,0,0,,"
+                    f"{{\\fad(220,220){fs_override}}}{fitted_text}"
+                )
         cursor += dur
 
     if not events:
@@ -185,8 +197,8 @@ def write_headline_ass(scenes: list[dict], audio_durations: list[float], ass_pat
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: HeadlineEN,{FONT_EN},62,&H00FFFFFF,&H000000FF,&H00000000,&H99080F1E,-1,0,0,0,100,100,0,0,3,22,0,2,90,90,240,1\n"
-        f"Style: HeadlineTE,{FONT_TE},60,&H00FFFFFF,&H000000FF,&H00000000,&H99080F1E,-1,0,0,0,100,100,0,0,3,22,0,2,90,90,240,1\n\n"
+        f"Style: HeadlineEN,{FONT_EN},{HEADLINE_MAX_FONT_SIZE_EN},&H00FFFFFF,&H000000FF,&H00000000,&H99080F1E,-1,0,0,0,100,100,0,0,3,{HEADLINE_OUTLINE_PX},0,2,{HEADLINE_MARGIN_X},{HEADLINE_MARGIN_X},240,1\n"
+        f"Style: HeadlineTE,{FONT_TE},{HEADLINE_MAX_FONT_SIZE_TE},&H00FFFFFF,&H000000FF,&H00000000,&H99080F1E,-1,0,0,0,100,100,0,0,3,{HEADLINE_OUTLINE_PX},0,2,{HEADLINE_MARGIN_X},{HEADLINE_MARGIN_X},240,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         + "\n".join(events)

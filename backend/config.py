@@ -39,6 +39,15 @@ FONT_EN = os.getenv("FONT_EN", "Segoe UI")
 FONT_TE = os.getenv("FONT_TE", "Nirmala UI")
 FONT_EN_FILE = os.getenv("FONT_EN_FILE", "C:/Windows/Fonts/segoeui.ttf")
 FONT_TE_FILE = os.getenv("FONT_TE_FILE", "C:/Windows/Fonts/Nirmala.ttc")
+FONT_EN_BOLD_FILE = os.getenv("FONT_EN_BOLD_FILE", "C:/Windows/Fonts/segoeuib.ttf")
+
+HEADLINE_MARGIN_X = int(os.getenv("HEADLINE_MARGIN_X", "90"))
+HEADLINE_OUTLINE_PX = int(os.getenv("HEADLINE_OUTLINE_PX", "22"))
+HEADLINE_MAX_WIDTH_PX = int(os.getenv("HEADLINE_MAX_WIDTH_PX", "840"))
+HEADLINE_MAX_LINES = int(os.getenv("HEADLINE_MAX_LINES", "2"))
+HEADLINE_MIN_FONT_SIZE = int(os.getenv("HEADLINE_MIN_FONT_SIZE", "36"))
+HEADLINE_MAX_FONT_SIZE_EN = int(os.getenv("HEADLINE_MAX_FONT_SIZE_EN", "62"))
+HEADLINE_MAX_FONT_SIZE_TE = int(os.getenv("HEADLINE_MAX_FONT_SIZE_TE", "60"))
 
 for directory in (STORAGE_DIR, JOBS_DIR, ASSETS_DIR):
     directory.mkdir(parents=True, exist_ok=True)

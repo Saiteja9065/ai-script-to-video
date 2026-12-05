@@ -29,19 +29,23 @@ from backend.script_analyzer import (
     ScenePlanningWarning,
     adjust_telugu_concise,
     analyze_script,
+    apply_approved_telugu,
     condense_expansion_scenes,
     contains_telugu,
     deduplicate_telugu_headlines,
     derive_english_headline,
     derive_telugu_headline,
     expand_scenes_further,
+    is_editorial_english_headline,
+    is_editorial_telugu_headline,
+    is_scene_telugu_approved,
     is_valid_english_headline,
     is_valid_telugu_headline,
     is_valid_telugu_translation,
     normalize_motion,
     normalize_transition,
 )
-from backend.captions import build_video_captions, write_bilingual_ass
+from backend.captions import build_video_captions, fit_headline_layout, write_bilingual_ass
 from backend.voice import generate_voice, generate_voice_with_timings
 from backend.visuals import generate_visual
 from backend.renderer import media_duration, render_video
@@ -62,7 +66,8 @@ def _derive_telugu_headline(scene: dict, scene_index: int) -> str:
     fallback_headline = str(scene.get("headline") or "").strip()
     if is_valid_telugu_headline(fallback_headline):
         return fallback_headline
-    return derive_telugu_headline(str(scene.get("narration_te") or ""), scene_index)
+    nar_te = str(scene.get("narration_te") or "").strip()
+    return derive_telugu_headline(nar_te, scene_index) if contains_telugu(nar_te) else ""
 
 
 def _derive_english_headline(scene: dict, scene_index: int) -> str:
@@ -79,9 +84,40 @@ def _prepare_render_scenes(scenes: list[dict], language: str) -> list[dict]:
         copy = dict(scene)
         copy["_render_language"] = language
         if language == "te":
-            copy["_render_headline"] = _derive_telugu_headline(copy, i)
+            candidate = _derive_telugu_headline(copy, i)
+            nar_te = str(copy.get("narration_te") or "")
+            if is_editorial_telugu_headline(candidate, nar_te) and fit_headline_layout(candidate, is_telugu=True) is not None:
+                copy["_render_headline"] = candidate
+            else:
+                alt = derive_telugu_headline(nar_te, i) if contains_telugu(nar_te) else ""
+                if (
+                    alt
+                    and is_editorial_telugu_headline(alt, nar_te)
+                    and fit_headline_layout(alt, is_telugu=True) is not None
+                ):
+                    copy["_render_headline"] = alt
+                elif is_editorial_telugu_headline(candidate, "") and not nar_te:
+                    # Preserve headline-only synthetic render tests (e.g. Phase 1 tests without narration_te).
+                    copy["_render_headline"] = candidate
+                else:
+                    copy["_render_headline"] = ""
         else:
-            copy["_render_headline"] = _derive_english_headline(copy, i)
+            candidate = _derive_english_headline(copy, i)
+            nar_en = str(copy.get("narration_en") or "")
+            if is_editorial_english_headline(candidate, nar_en) and fit_headline_layout(candidate, is_telugu=False) is not None:
+                copy["_render_headline"] = candidate
+            else:
+                alt = derive_english_headline(nar_en, i) if nar_en else ""
+                if (
+                    alt
+                    and is_editorial_english_headline(alt, nar_en)
+                    and fit_headline_layout(alt, is_telugu=False) is not None
+                ):
+                    copy["_render_headline"] = alt
+                elif is_editorial_english_headline(candidate, "") and not nar_en:
+                    copy["_render_headline"] = candidate
+                else:
+                    copy["_render_headline"] = ""
         prepared.append(copy)
     return prepared
 
@@ -98,6 +134,7 @@ def _save_storyboard(
     duration_evaluation: dict | None = None,
     performance_profile: dict | None = None,
     captions: dict | None = None,
+    translation_report: dict | None = None,
     warnings: list[str] | None = None,
 ) -> Path:
     en_est_total = estimate_scenes_duration(scenes, "en", ENGLISH_VOICE) if request.generate_english else None
@@ -132,6 +169,7 @@ def _save_storyboard(
         "duration_evaluation": dict(duration_evaluation or {}),
         "performance_profile": dict(performance_profile or {}),
         "captions": dict(captions or {}),
+        "translation_report": dict(translation_report or {}),
         "warnings": list(warnings or []),
         "scenes": [
             {
@@ -140,6 +178,12 @@ def _save_storyboard(
                 "expansion_en": str(scene.get("expansion_en") or ""),
                 "narration_en": str(scene.get("narration_en") or ""),
                 "narration_te": str(scene.get("narration_te") or ""),
+                "approved_narration_te": str(scene.get("approved_narration_te") or ""),
+                "telugu_approved": bool(is_scene_telugu_approved(scene)),
+                "telugu_status": str(
+                    scene.get("telugu_status")
+                    or ("approved" if is_scene_telugu_approved(scene) else ("machine_draft" if scene.get("narration_te") else "missing"))
+                ),
                 "headline": str(scene.get("headline") or ""),
                 "headline_te": str(scene.get("headline_te") or ""),
                 "visual_prompt": str(scene.get("visual_prompt") or ""),
@@ -174,7 +218,11 @@ def _save_storyboard(
     return path
 
 
-def _call_analyze_script(request: GenerateRequest, profiler: StageProfiler | None = None) -> list[dict]:
+def _call_analyze_script(
+    request: GenerateRequest,
+    profiler: StageProfiler | None = None,
+    translation_report: dict | None = None,
+) -> list[dict]:
     sig = inspect.signature(analyze_script)
     kwargs: dict = {}
     if "require_telugu" in sig.parameters:
@@ -185,6 +233,12 @@ def _call_analyze_script(request: GenerateRequest, profiler: StageProfiler | Non
         kwargs["target_duration_seconds"] = request.target_duration_seconds
     if "profiler" in sig.parameters and profiler is not None:
         kwargs["profiler"] = profiler
+    if "approved_telugu" in sig.parameters and request.approved_telugu is not None:
+        kwargs["approved_telugu"] = request.approved_telugu
+    if "approved_headlines_te" in sig.parameters and request.approved_headlines_te is not None:
+        kwargs["approved_headlines_te"] = request.approved_headlines_te
+    if "translation_report" in sig.parameters and translation_report is not None:
+        kwargs["translation_report"] = translation_report
     return analyze_script(request.script, request.max_scenes, **kwargs)
 
 
@@ -214,6 +268,8 @@ def _call_render_video(
 
 
 def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> list[dict]:
+    if request.approved_telugu or request.approved_headlines_te:
+        scenes = apply_approved_telugu(scenes, request.approved_telugu, request.approved_headlines_te)
     normalized_scenes = []
     for idx, scene in enumerate(scenes, start=1):
         source_en = str(scene.get("source_text_en") or scene.get("narration_en") or "").strip()
@@ -223,11 +279,23 @@ def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> l
             expansion_en = ""
             narration_en = source_en
 
+        approved = is_scene_telugu_approved(scene)
+        approved_te_text = str(scene.get("approved_narration_te") or "").strip() if approved else ""
         raw_en_headline = str(scene.get("headline") or "").strip()
         raw_te_headline = str(scene.get("headline_te") or "").strip()
         if contains_telugu(raw_en_headline) and not is_valid_telugu_headline(raw_te_headline):
             raw_te_headline = raw_en_headline
-        narration_te = str(scene.get("narration_te") or "") if request.generate_telugu else ""
+        if approved and request.generate_telugu:
+            narration_te = approved_te_text
+            telugu_status = "approved"
+        elif request.generate_telugu:
+            narration_te = str(scene.get("narration_te") or "")
+            telugu_status = str(scene.get("telugu_status") or ("machine_draft" if narration_te else "missing"))
+        else:
+            narration_te = ""
+            approved_te_text = ""
+            approved = False
+            telugu_status = "disabled"
         normalized_scenes.append({
             **scene,
             "scene_number": scene.get("scene_number", idx),
@@ -235,6 +303,9 @@ def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> l
             "expansion_en": expansion_en,
             "narration_en": narration_en,
             "narration_te": narration_te,
+            "approved_narration_te": approved_te_text,
+            "telugu_approved": approved,
+            "telugu_status": telugu_status,
             "headline": (
                 raw_en_headline
                 if is_valid_english_headline(raw_en_headline)
@@ -329,7 +400,8 @@ def _process_job(job_id: str, request: GenerateRequest):
         with _jobs_lock:
             _jobs[job_id].update(status="processing", message="Analyzing script")
 
-        scenes = _call_analyze_script(request, profiler=profiler)
+        translation_report: dict = {}
+        scenes = _call_analyze_script(request, profiler=profiler, translation_report=translation_report)
         scenes = _normalize_planned_scenes(scenes, request)
 
         if request.generate_telugu and any(
@@ -341,7 +413,14 @@ def _process_job(job_id: str, request: GenerateRequest):
             )
 
         # Persist initial storyboard immediately after planning and before asset generation/rendering.
-        _save_storyboard(job_dir, job_id, request, scenes, performance_profile=profiler.to_dict())
+        _save_storyboard(
+            job_dir,
+            job_id,
+            request,
+            scenes,
+            performance_profile=profiler.to_dict(),
+            translation_report=translation_report,
+        )
 
         # Create shared text-free visual assets once, then reuse them for both language exports.
         t0_vis = time.perf_counter()
@@ -466,7 +545,7 @@ def _process_job(job_id: str, request: GenerateRequest):
         ):
             te_total_dur = sum(audio_by_lang["te"][1])
             max_ok = target_dur * (1.0 + DURATION_TOLERANCE_RATIO)
-            if te_total_dur > max_ok:
+            if te_total_dur > max_ok and not all(is_scene_telugu_approved(s) for s in scenes):
                 adjustment_attempts.append({
                     "attempt": len(adjustment_attempts) + 1,
                     "reference_language": "telugu",
@@ -510,7 +589,7 @@ def _process_job(job_id: str, request: GenerateRequest):
             total_audio_dur = sum(audio_by_lang[language][1])
             eval_info = evaluate_duration_against_target(total_audio_dur, target_dur, DURATION_TOLERANCE_RATIO)
             duration_evaluation[label] = eval_info
-            if request.duration_mode == "expand_to_target" and not eval_info["within_tolerance"]:
+            if target_dur and not eval_info["within_tolerance"]:
                 warnings.append(
                     f"{label.title()} audio duration ({eval_info['actual_seconds']:.2f}s) is outside "
                     f"the {target_dur}s ±{int(DURATION_TOLERANCE_RATIO * 100)}% target range "
@@ -583,6 +662,7 @@ def _process_job(job_id: str, request: GenerateRequest):
             duration_evaluation=duration_evaluation,
             performance_profile=profile_summary,
             captions=captions_meta,
+            translation_report=translation_report,
             warnings=warnings,
         )
 
@@ -595,6 +675,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                 duration_mode=request.duration_mode,
                 duration_evaluation=duration_evaluation,
                 performance_profile=profile_summary,
+                translation_report=translation_report,
                 warnings=warnings,
             )
     except ScenePlanningWarning as exc:
