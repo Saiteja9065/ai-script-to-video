@@ -54,7 +54,7 @@ def test_preserve_script_mode_keeps_exact_source_without_expansion(monkeypatch):
         "scenes": [
             {
                 "scene_number": 1,
-                "narration_te": "ఒక చిన్న దయగల పని సమాజాన్ని మార్చగలదు.",
+                "narration_te": "ఒక చిన్న దయగల పని సమాజాన్ని మార్చగలదు. ఆప్యాయతగల చర్యలు పొరుగువారి మధ్య నమ్మకాన్ని పెంచుతాయి.",
                 "headline": "Kindness Transforms",
                 "headline_te": "దయ మార్పు",
             },
@@ -187,7 +187,7 @@ def test_closed_loop_short_first_pass_triggers_at_most_one_adjustment_and_measur
             "source_text_en": "A small act of kindness can transform a community.",
             "expansion_en": "Warm gestures invite trust across neighbours.",
             "narration_en": "A small act of kindness can transform a community. Warm gestures invite trust across neighbours.",
-            "narration_te": "ఒక చిన్న దయగల పని సమాజాన్ని మార్చగలదు.",
+            "narration_te": "ఒక చిన్న దయగల పని సమాజాన్ని మార్చగలదు. ఆప్యాయతగల చర్యలు పొరుగువారి మధ్య నమ్మకాన్ని పెంచుతాయి.",
             "visual_prompt": "Warm sunrise street",
             "headline": "Kindness First",
             "headline_te": "దయ మొదటి అడుగు",
@@ -203,7 +203,7 @@ def test_closed_loop_short_first_pass_triggers_at_most_one_adjustment_and_measur
                 "A small act of kindness can transform a community. Warm gestures invite trust across neighbours. "
                 "Every shared smile encourages others to care."
             ),
-            "narration_te": "ఒక చిన్న దయగల పని సమాజాన్ని మార్చగలదు మరియు ప్రతి చిరునవ్వు ఇతరులను ప్రోత్సహిస్తుంది.",
+            "narration_te": "ఒక చిన్న దయగల పని సమాజాన్ని మార్చగలదు. ఆప్యాయతగల చర్యలు నమ్మకాన్ని పెంచుతాయి. ప్రతి చిరునవ్వు ఇతరులను ప్రోత్సహిస్తుంది.",
         }
     ]
 
@@ -354,9 +354,9 @@ def test_streamlit_duration_controls_and_download_persistence(monkeypatch):
     assert at.session_state["target_duration_selector"] == 60
 
     at.text_area[0].set_value(FOUR_SENTENCES)
-    at.get("segmented_control")[0].set_value("preserve_script")
-    at.get("segmented_control")[1].set_value(45)
-    at.form_submit_button[0].click().run()
+    at.segmented_control(key="duration_mode_selector").set_value("preserve_script")
+    at.segmented_control(key="target_duration_selector").set_value(45)
+    at.button(key="FormSubmitter:generate_form-Generate videos").click().run()
     assert not at.exception
     assert len(posted_payloads) == 1
     assert posted_payloads[0]["duration_mode"] == "preserve_script"

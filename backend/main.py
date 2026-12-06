@@ -1,8 +1,12 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import inspect
 import json
+import os
 from pathlib import Path
-from threading import Thread, Lock
+from queue import Empty, Full, Queue
+import shutil
+from threading import Lock, Thread
 import time
 from uuid import uuid4
 import traceback
@@ -13,6 +17,7 @@ from backend.config import (
     ASSETS_DIR,
     DURATION_TOLERANCE_RATIO,
     ENGLISH_VOICE,
+    JOB_QUEUE_MAXSIZE,
     JOBS_DIR,
     MAX_EXPANSION_PASSES,
     MAX_TELUGU_ADJUSTMENT_PASSES,
@@ -38,12 +43,14 @@ from backend.script_analyzer import (
     expand_scenes_further,
     is_editorial_english_headline,
     is_editorial_telugu_headline,
+    is_headline_te_approved,
     is_scene_telugu_approved,
     is_valid_english_headline,
     is_valid_telugu_headline,
     is_valid_telugu_translation,
     normalize_motion,
     normalize_transition,
+    validate_final_telugu_scene,
 )
 from backend.captions import build_video_captions, fit_headline_layout, write_bilingual_ass
 from backend.voice import generate_voice, generate_voice_with_timings
@@ -54,9 +61,130 @@ _ORIGINAL_GENERATE_VOICE = generate_voice
 
 STORYBOARD_SCHEMA_VERSION = "2.0"
 
-app = FastAPI(title="AI Script-to-Video Generator", version="0.1.0")
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    global _shutting_down
+    with _worker_lock:
+        _shutting_down = False
+    try:
+        yield
+    finally:
+        shutdown_worker(wait=True, timeout=5.0, cancel_queued=True)
+
+
+app = FastAPI(title="AI Script-to-Video Generator", version="0.1.0", lifespan=_app_lifespan)
 _jobs: dict[str, dict] = {}
 _jobs_lock = Lock()
+_SHUTDOWN_SENTINEL = object()
+_job_queue: Queue = Queue(maxsize=JOB_QUEUE_MAXSIZE)
+_worker_lock = Lock()
+_worker_thread: Thread | None = None
+_shutting_down = False
+
+
+def _mark_job_failed_if_active(job_id: str, reason: str) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is not None and job.get("status") in ("queued", "processing"):
+            job.update(
+                status="failed",
+                message="Video generation failed",
+                error=reason,
+            )
+
+
+def _job_worker_loop() -> None:
+    """Process queued video generation jobs sequentially on a single bounded worker."""
+    while True:
+        item = _job_queue.get()
+        if item is _SHUTDOWN_SENTINEL:
+            _job_queue.task_done()
+            break
+        job_id, request = item
+        try:
+            _process_job(job_id, request)
+        except Exception as exc:
+            traceback.print_exc()
+            _mark_job_failed_if_active(job_id, f"Unhandled worker error: {exc}")
+        finally:
+            _job_queue.task_done()
+
+
+def _ensure_worker_started() -> Thread:
+    global _worker_thread
+    with _worker_lock:
+        if _shutting_down:
+            raise HTTPException(
+                status_code=503,
+                detail="Worker is shutting down and cannot accept new jobs.",
+            )
+        if _worker_thread is None or not _worker_thread.is_alive():
+            _worker_thread = Thread(
+                target=_job_worker_loop,
+                name="video-job-worker",
+                daemon=True,
+            )
+            _worker_thread.start()
+        return _worker_thread
+
+
+def _enqueue_job(job_id: str, request: GenerateRequest) -> None:
+    _ensure_worker_started()
+    try:
+        _job_queue.put_nowait((job_id, request))
+    except Full as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Job queue is full (capacity {_job_queue.maxsize}). Please retry shortly.",
+        ) from exc
+
+
+def shutdown_worker(*, wait: bool = True, timeout: float = 5.0, cancel_queued: bool = True) -> None:
+    """Gracefully stop the single worker thread and fail any unstarted queued jobs cleanly."""
+    global _shutting_down, _worker_thread
+    with _worker_lock:
+        _shutting_down = True
+        worker = _worker_thread
+        if cancel_queued:
+            drained: list[tuple[str, GenerateRequest]] = []
+            while True:
+                try:
+                    queued_item = _job_queue.get_nowait()
+                except Empty:
+                    break
+                if queued_item is _SHUTDOWN_SENTINEL:
+                    _job_queue.task_done()
+                    continue
+                drained.append(queued_item)
+                _job_queue.task_done()
+            for q_job_id, _ in drained:
+                _mark_job_failed_if_active(
+                    q_job_id,
+                    "Worker shut down before queued job started.",
+                )
+        if worker is not None and worker.is_alive():
+            try:
+                _job_queue.put_nowait(_SHUTDOWN_SENTINEL)
+            except Full:
+                _job_queue.put(_SHUTDOWN_SENTINEL, timeout=1.0)
+    if wait and worker is not None and worker.is_alive():
+        worker.join(timeout=timeout)
+    with _worker_lock:
+        if _worker_thread is worker and (worker is None or not worker.is_alive()):
+            _worker_thread = None
+
+
+def reset_job_queue(*, maxsize: int | None = None, clear_jobs: bool = False) -> None:
+    """Reset the bounded queue cleanly after stopping any running worker (for tests/restart)."""
+    global _job_queue, _shutting_down
+    shutdown_worker(wait=True, timeout=5.0, cancel_queued=True)
+    with _worker_lock:
+        size = max(1, int(maxsize if maxsize is not None else JOB_QUEUE_MAXSIZE))
+        _job_queue = Queue(maxsize=size)
+        _shutting_down = False
+    if clear_jobs:
+        with _jobs_lock:
+            _jobs.clear()
 
 
 def _derive_telugu_headline(scene: dict, scene_index: int) -> str:
@@ -77,13 +205,30 @@ def _derive_english_headline(scene: dict, scene_index: int) -> str:
     return derive_english_headline(str(scene.get("narration_en") or ""), scene_index)
 
 
-def _prepare_render_scenes(scenes: list[dict], language: str) -> list[dict]:
+def _prepare_render_scenes(
+    scenes: list[dict],
+    language: str,
+    warnings: list[str] | None = None,
+) -> list[dict]:
     working = deduplicate_telugu_headlines(scenes) if language == "te" else scenes
     prepared = []
     for i, scene in enumerate(working, start=1):
         copy = dict(scene)
         copy["_render_language"] = language
         if language == "te":
+            if is_headline_te_approved(copy):
+                approved_hl = str(copy.get("approved_headline_te") or copy.get("headline_te") or "").strip()
+                copy["_render_headline"] = approved_hl
+                if fit_headline_layout(approved_hl, is_telugu=True) is None and warnings is not None:
+                    msg = (
+                        f"Scene {i} approved Telugu headline exceeds standard width; "
+                        "adjusted headline font/wrapping without altering text."
+                    )
+                    if msg not in warnings:
+                        warnings.append(msg)
+                prepared.append(copy)
+                continue
+
             candidate = _derive_telugu_headline(copy, i)
             nar_te = str(copy.get("narration_te") or "")
             if is_editorial_telugu_headline(candidate, nar_te) and fit_headline_layout(candidate, is_telugu=True) is not None:
@@ -186,6 +331,14 @@ def _save_storyboard(
                 ),
                 "headline": str(scene.get("headline") or ""),
                 "headline_te": str(scene.get("headline_te") or ""),
+                "approved_headline_te": str(scene.get("approved_headline_te") or ""),
+                "headline_te_approved": bool(is_headline_te_approved(scene)),
+                "headline_te_status": str(
+                    scene.get("headline_te_status")
+                    or ("approved" if is_headline_te_approved(scene) else ("machine_draft" if scene.get("headline_te") else "missing"))
+                ),
+                "approved_source_hash": str(scene.get("approved_source_hash") or ""),
+                "approval_stale": bool(scene.get("approval_stale")),
                 "visual_prompt": str(scene.get("visual_prompt") or ""),
                 "motion": normalize_motion(scene.get("motion"), idx),
                 "transition": normalize_transition(scene.get("transition")),
@@ -237,6 +390,8 @@ def _call_analyze_script(
         kwargs["approved_telugu"] = request.approved_telugu
     if "approved_headlines_te" in sig.parameters and request.approved_headlines_te is not None:
         kwargs["approved_headlines_te"] = request.approved_headlines_te
+    if "approved_source_hashes" in sig.parameters and getattr(request, "approved_source_hashes", None) is not None:
+        kwargs["approved_source_hashes"] = request.approved_source_hashes
     if "translation_report" in sig.parameters and translation_report is not None:
         kwargs["translation_report"] = translation_report
     return analyze_script(request.script, request.max_scenes, **kwargs)
@@ -244,9 +399,15 @@ def _call_analyze_script(
 
 def _call_duration_helper(fn, *args, profiler: StageProfiler | None = None, **kwargs):
     sig = inspect.signature(fn)
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     if "profiler" in sig.parameters and profiler is not None:
         kwargs["profiler"] = profiler
-    return fn(*args, **kwargs)
+    filtered = (
+        {k: v for k, v in kwargs.items() if k in sig.parameters}
+        if not accepts_var_kw
+        else kwargs
+    )
+    return fn(*args, **filtered)
 
 
 def _call_render_video(
@@ -268,8 +429,14 @@ def _call_render_video(
 
 
 def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> list[dict]:
-    if request.approved_telugu or request.approved_headlines_te:
-        scenes = apply_approved_telugu(scenes, request.approved_telugu, request.approved_headlines_te)
+    ext_hashes = getattr(request, "approved_source_hashes", None)
+    if request.approved_telugu or request.approved_headlines_te or ext_hashes:
+        scenes = apply_approved_telugu(
+            scenes,
+            request.approved_telugu,
+            request.approved_headlines_te,
+            approved_source_hashes=ext_hashes,
+        )
     normalized_scenes = []
     for idx, scene in enumerate(scenes, start=1):
         source_en = str(scene.get("source_text_en") or scene.get("narration_en") or "").strip()
@@ -296,6 +463,22 @@ def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> l
             approved_te_text = ""
             approved = False
             telugu_status = "disabled"
+        approved_hl = is_headline_te_approved(scene)
+        approved_hl_text = str(scene.get("approved_headline_te") or scene.get("headline_te") or "").strip() if approved_hl else ""
+        if approved_hl and request.generate_telugu:
+            final_te_headline = approved_hl_text
+            hl_te_status = "approved"
+        elif request.generate_telugu:
+            final_te_headline = raw_te_headline
+            hl_te_status = str(
+                scene.get("headline_te_status")
+                or ("machine_draft" if is_valid_telugu_headline(final_te_headline) else "missing")
+            )
+        else:
+            final_te_headline = ""
+            approved_hl_text = ""
+            approved_hl = False
+            hl_te_status = "disabled"
         normalized_scenes.append({
             **scene,
             "scene_number": scene.get("scene_number", idx),
@@ -311,13 +494,35 @@ def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> l
                 if is_valid_english_headline(raw_en_headline)
                 else derive_english_headline(narration_en, idx)
             ),
-            "headline_te": raw_te_headline if request.generate_telugu else "",
+            "headline_te": final_te_headline,
+            "approved_headline_te": approved_hl_text,
+            "headline_te_approved": approved_hl,
+            "headline_te_status": hl_te_status,
+            "approved_source_hash": str(scene.get("approved_source_hash") or ""),
+            "approval_stale": bool(scene.get("approval_stale")),
             "motion": normalize_motion(request.motion or scene.get("motion"), idx),
             "transition": normalize_transition(request.transition or scene.get("transition")),
             "estimated_duration_en": estimate_text_duration(narration_en, "en", ENGLISH_VOICE),
             "estimated_duration_te": estimate_text_duration(narration_te, "te", TELUGU_VOICE) if narration_te else 0.0,
         })
     return deduplicate_telugu_headlines(normalized_scenes) if request.generate_telugu else normalized_scenes
+
+
+def _audio_version_dir(job_dir: Path, version: int) -> Path:
+    return job_dir / f"audio_v{version}"
+
+
+def _write_manifest_atomic(job_dir: Path, manifest: dict) -> Path:
+    """Persist manifest.json via temp write + atomic os.replace."""
+    manifest_path = job_dir / "manifest.json"
+    tmp_path = job_dir / f"manifest.json.{uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp_path), str(manifest_path))
+        return manifest_path
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def _synthesize_language_audio(
@@ -331,15 +536,27 @@ def _synthesize_language_audio(
     previous_durations: list[float] | None = None,
     previous_timings: list[list[dict]] | None = None,
     profiler: StageProfiler | None = None,
+    version_dir: Path | None = None,
+    is_candidate_attempt: bool = False,
 ) -> tuple[list[Path], list[float], list[str], list[list[dict]]]:
     audio_paths: list[Path] = []
     durations: list[float] = []
     texts: list[str] = []
     timings: list[list[dict]] = []
+    output_dir = version_dir if version_dir is not None else _audio_version_dir(job_dir, 1)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    require_physical_file = bool(is_candidate_attempt or generate_voice is _ORIGINAL_GENERATE_VOICE)
+
     for i, scene in enumerate(scenes, start=1):
         text = scene["narration_en"] if language == "en" else scene["narration_te"]
+        if language == "te" and scene.get("telugu_status") == "unresolved":
+            raise ScenePlanningWarning(
+                f"Scene {scene.get('scene_number', i)} Telugu translation is unresolved; refusing TTS synthesis."
+            )
         texts.append(text)
-        # Skip duplicate TTS synthesis when an adjustment pass left this scene unchanged.
+        target_audio_path = output_dir / f"{label}_{i:02d}.mp3"
+        # Skip duplicate TTS synthesis when an adjustment pass left this scene unchanged,
+        # copying into the isolated candidate version directory when switching versions.
         if (
             previous_texts is not None
             and previous_paths is not None
@@ -347,8 +564,17 @@ def _synthesize_language_audio(
             and i - 1 < len(previous_texts)
             and text == previous_texts[i - 1]
             and previous_paths[i - 1].is_file()
+            and previous_paths[i - 1].stat().st_size > 0
         ):
-            audio_paths.append(previous_paths[i - 1])
+            prev_path = previous_paths[i - 1]
+            if prev_path.resolve() != target_audio_path.resolve():
+                shutil.copy2(str(prev_path), str(target_audio_path))
+                if not target_audio_path.is_file() or target_audio_path.stat().st_size <= 0:
+                    raise RuntimeError(f"Failed copying unchanged audio into version dir: {target_audio_path}")
+                active_path = target_audio_path
+            else:
+                active_path = prev_path
+            audio_paths.append(active_path)
             durations.append(previous_durations[i - 1])
             cached_events = (
                 previous_timings[i - 1]
@@ -359,7 +585,6 @@ def _synthesize_language_audio(
             continue
 
         t0 = time.perf_counter()
-        target_audio_path = job_dir / f"{label}_{i:02d}.mp3"
         if generate_voice is _ORIGINAL_GENERATE_VOICE:
             audio_path, raw_events = generate_voice_with_timings(text, language, target_audio_path)
         else:
@@ -367,27 +592,275 @@ def _synthesize_language_audio(
             raw_events = []
         if profiler is not None:
             profiler.record("edge_tts_synthesis", time.perf_counter() - t0, calls=1)
-        audio_paths.append(audio_path)
-        timings.append(raw_events)
+        if require_physical_file and (
+            not audio_path.is_file() or audio_path.stat().st_size <= 0
+        ):
+            raise RuntimeError(f"Synthesized audio missing or empty for {label} scene {i}: {audio_path}")
         try:
-            durations.append(media_duration(audio_path))
+            dur = media_duration(audio_path)
         except (RuntimeError, ValueError):
             # Legacy mocked tests write dummy bytes instead of real MP3s.
             voice_name = ENGLISH_VOICE if language == "en" else TELUGU_VOICE
-            durations.append(estimate_text_duration(text, language, voice_name))
+            dur = estimate_text_duration(text, language, voice_name)
+        if dur <= 0:
+            raise RuntimeError(f"Synthesized audio duration invalid ({dur}) for {label} scene {i}")
+        audio_paths.append(audio_path)
+        timings.append(raw_events)
+        durations.append(dur)
     return audio_paths, durations, texts, timings
+
+
+def _clone_other_languages_to_version(
+    audio_by_lang: dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]],
+    *,
+    skip_language: str,
+    target_dir: Path,
+) -> dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]]:
+    """Copy existing other-language clips into target_dir so every version is self-contained."""
+    cloned: dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]] = {}
+    target_resolved = target_dir.resolve()
+    for lang_key, (paths, durs, texts, timings) in audio_by_lang.items():
+        if lang_key == skip_language:
+            continue
+        new_paths: list[Path] = []
+        for idx, src_path in enumerate(paths, start=1):
+            label = "english" if lang_key == "en" else "telugu"
+            dst_path = target_dir / (src_path.name if src_path.name else f"{label}_{idx:02d}.mp3")
+            if src_path.is_file() and src_path.stat().st_size > 0:
+                if src_path.resolve().parent != target_resolved:
+                    shutil.copy2(str(src_path), str(dst_path))
+                if not dst_path.is_file() or dst_path.stat().st_size <= 0:
+                    raise RuntimeError(f"Failed cloning {label} scene {idx} audio to {dst_path}")
+                new_paths.append(dst_path)
+            else:
+                new_paths.append(dst_path)
+        cloned[lang_key] = (new_paths, list(durs), list(texts), list(timings))
+    return cloned
+
+
+def _validate_audio_version_complete(
+    audio_by_lang: dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]],
+    scenes: list[dict],
+    version_dir: Path,
+    *,
+    require_physical_files: bool,
+) -> None:
+    """Validate that every clip for every active language exists inside the single version_dir."""
+    version_resolved = version_dir.resolve()
+    for lang_key, (paths, durs, texts, _) in audio_by_lang.items():
+        label = "english" if lang_key == "en" else "telugu"
+        if not (len(scenes) == len(paths) == len(durs) == len(texts)):
+            raise RuntimeError(f"Version {version_dir.name} scene/audio count mismatch for {label}")
+        for idx, (scene, path, dur, synth_text) in enumerate(zip(scenes, paths, durs, texts), start=1):
+            if path.resolve().parent != version_resolved:
+                raise RuntimeError(
+                    f"Cross-version audio path detected in {version_dir.name} for {label} scene {idx}: {path}"
+                )
+            if dur <= 0:
+                raise RuntimeError(f"Invalid duration ({dur}) in {version_dir.name} for {label} scene {idx}")
+            expected_text = scene["narration_en"] if lang_key == "en" else scene["narration_te"]
+            if expected_text != synth_text:
+                raise RuntimeError(f"Text mismatch in {version_dir.name} for {label} scene {idx}")
+            if require_physical_files or any(p.exists() for p in paths):
+                if not path.is_file() or path.stat().st_size <= 0:
+                    raise RuntimeError(f"Candidate audio missing or empty in {version_dir.name}: {path}")
+
+
+def _activate_audio_version(
+    job_dir: Path,
+    manifest: dict,
+    version: int,
+    version_dir: Path,
+    audio_by_lang: dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]],
+    scenes: list[dict],
+    *,
+    require_physical_files: bool,
+) -> dict:
+    """Validate an isolated audio version and atomically switch manifest.json to activate it."""
+    _validate_audio_version_complete(
+        audio_by_lang,
+        scenes,
+        version_dir,
+        require_physical_files=require_physical_files,
+    )
+    lang_records = {}
+    for lang_key, (paths, durs, texts, _) in audio_by_lang.items():
+        label = "english" if lang_key == "en" else "telugu"
+        lang_records[label] = {
+            "files": [p.name for p in paths],
+            "durations": [round(float(d), 4) for d in durs],
+            "texts": list(texts),
+        }
+    updated_manifest = {
+        "active_version": version,
+        "versions": {
+            **manifest.get("versions", {}),
+            str(version): {
+                "version_dir": version_dir.name,
+                "languages": lang_records,
+                "status": "active",
+            },
+        },
+    }
+    _write_manifest_atomic(job_dir, updated_manifest)
+    manifest.clear()
+    manifest.update(updated_manifest)
+    return manifest
+
+
+def _cleanup_obsolete_audio_versions(job_dir: Path, active_version: int) -> None:
+    """Remove superseded audio_v* directories only after rendering has completed."""
+    keep_name = f"audio_v{active_version}"
+    for child in job_dir.glob("audio_v*"):
+        if child.is_dir() and child.name != keep_name:
+            shutil.rmtree(child, ignore_errors=True)
+
+
+def _run_atomic_adjustment_attempt(
+    *,
+    attempt_meta: dict,
+    current_version: int,
+    manifest: dict,
+    scenes: list[dict],
+    candidate_builder,
+    language: str,
+    label: str,
+    job_dir: Path,
+    request: GenerateRequest,
+    audio_by_lang: dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]],
+    translation_report: dict,
+    warnings: list[str],
+    failure_prefix: str,
+    profiler: StageProfiler | None = None,
+) -> tuple[list[dict], int]:
+    candidate_version = current_version + 1
+    candidate_dir = _audio_version_dir(job_dir, candidate_version)
+    prev_paths, prev_durs, prev_texts, prev_timings = audio_by_lang[language]
+    attempt_report: dict = {}
+    try:
+        cand_sig = inspect.signature(candidate_builder)
+        if "translation_report" in cand_sig.parameters:
+            raw_candidate = candidate_builder(translation_report=attempt_report)
+        else:
+            raw_candidate = candidate_builder()
+
+        candidate_scenes = _normalize_planned_scenes(raw_candidate, request)
+        if request.generate_telugu and any(
+            not validate_final_telugu_scene(s)[0] for s in candidate_scenes
+        ):
+            raise ScenePlanningWarning("Candidate scenes failed final Telugu validation.")
+        if language == "te" and any(
+            str(new_s.get("narration_en") or "") != str(old_s.get("narration_en") or "")
+            for new_s, old_s in zip(candidate_scenes, scenes)
+        ):
+            raise RuntimeError("Telugu phrasing adjustment unexpectedly modified English narration.")
+
+        cand_lang_audio = _synthesize_language_audio(
+            candidate_scenes,
+            language,
+            label,
+            job_dir,
+            previous_texts=prev_texts,
+            previous_paths=prev_paths,
+            previous_durations=prev_durs,
+            previous_timings=prev_timings,
+            profiler=profiler,
+            version_dir=candidate_dir,
+            is_candidate_attempt=True,
+        )
+        candidate_all_audio = _clone_other_languages_to_version(
+            audio_by_lang,
+            skip_language=language,
+            target_dir=candidate_dir,
+        )
+        candidate_all_audio[language] = cand_lang_audio
+
+        _activate_audio_version(
+            job_dir,
+            manifest,
+            candidate_version,
+            candidate_dir,
+            candidate_all_audio,
+            candidate_scenes,
+            require_physical_files=True,
+        )
+        audio_by_lang.clear()
+        audio_by_lang.update(candidate_all_audio)
+        if attempt_report.get("normalizations"):
+            existing_norms = list(translation_report.get("normalizations") or [])
+            existing_norms.extend(attempt_report["normalizations"])
+            translation_report["normalizations"] = existing_norms
+        attempt_meta["audio_version"] = candidate_version
+        attempt_meta["adjusted_duration_seconds"] = round(sum(audio_by_lang[language][1]), 3)
+        attempt_meta["status"] = "completed"
+        return candidate_scenes, candidate_version
+    except Exception as exc:
+        shutil.rmtree(candidate_dir, ignore_errors=True)
+        attempt_meta["status"] = "failed"
+        attempt_meta["error"] = str(exc)
+        warnings.append(f"{failure_prefix} ({exc}); keeping initial narration.")
+        return scenes, current_version
+
+
+def _verify_render_consistency(
+    scenes: list[dict],
+    audio_by_lang: dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]],
+    languages: list[tuple[str, str]],
+    *,
+    job_dir: Path | None = None,
+    active_version: int | None = None,
+) -> None:
+    """Verify active version consistency, audio files, storyboard scenes, and caption text match before rendering."""
+    expected_version_dir = (
+        _audio_version_dir(job_dir, active_version).resolve()
+        if job_dir is not None and active_version is not None
+        else None
+    )
+    if job_dir is not None and active_version is not None:
+        manifest_path = job_dir / "manifest.json"
+        if manifest_path.is_file():
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest_data.get("active_version") != active_version:
+                raise RuntimeError(
+                    f"Manifest active_version ({manifest_data.get('active_version')}) != {active_version}"
+                )
+
+    for language, label in languages:
+        if language not in audio_by_lang:
+            raise RuntimeError(f"Missing audio timeline for language {label}")
+        paths, durs, synth_texts, _ = audio_by_lang[language]
+        if not (len(scenes) == len(paths) == len(durs) == len(synth_texts)):
+            raise RuntimeError(f"Scene/audio count mismatch for language {label}")
+        enforce_disk_files = generate_voice is _ORIGINAL_GENERATE_VOICE or any(p.exists() for p in paths)
+        for idx, (scene, audio_path, synth_text) in enumerate(zip(scenes, paths, synth_texts), start=1):
+            if expected_version_dir is not None and audio_path.resolve().parent != expected_version_dir:
+                raise RuntimeError(
+                    f"Mixed audio version detected in {label} scene {idx}: {audio_path} outside {expected_version_dir}"
+                )
+            if enforce_disk_files and (not audio_path.is_file() or audio_path.stat().st_size <= 0):
+                raise RuntimeError(f"Missing or empty audio file before render: {audio_path}")
+            expected_text = scene["narration_en"] if language == "en" else scene["narration_te"]
+            if expected_text != synth_text:
+                raise RuntimeError(
+                    f"Pre-render narration mismatch in {label} scene {idx}: storyboard text differs from synthesized audio."
+                )
+            if language == "te" and scene.get("telugu_status") == "unresolved":
+                raise ScenePlanningWarning(
+                    f"Scene {idx} Telugu translation is marked unresolved; refusing render."
+                )
 
 
 @app.get("/")
 def root():
     return {"message": "AI Script-to-Video API", "docs": "/docs"}
 
+
 def _process_job(job_id: str, request: GenerateRequest):
     job_dir = JOBS_DIR / job_id
     asset_dir = ASSETS_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-    asset_dir.mkdir(parents=True, exist_ok=True)
     try:
+        job_dir.mkdir(parents=True, exist_ok=True)
+        asset_dir.mkdir(parents=True, exist_ok=True)
         languages = []
         if request.generate_english:
             languages.append(("en", "english"))
@@ -405,11 +878,11 @@ def _process_job(job_id: str, request: GenerateRequest):
         scenes = _normalize_planned_scenes(scenes, request)
 
         if request.generate_telugu and any(
-            not is_valid_telugu_translation(scene.get("narration_te"), scene.get("narration_en", ""))
+            not validate_final_telugu_scene(scene)[0] or scene.get("telugu_status") == "unresolved"
             for scene in scenes
         ):
             raise ScenePlanningWarning(
-                "Telugu translation is unavailable. No Telugu audio was generated."
+                "Telugu translation is missing or failed final validation. No Telugu audio was generated."
             )
 
         # Persist initial storyboard immediately after planning and before asset generation/rendering.
@@ -432,13 +905,31 @@ def _process_job(job_id: str, request: GenerateRequest):
         adjustment_attempts: list[dict] = []
         warnings: list[str] = []
         target_dur = request.target_duration_seconds
+        active_version = 1
+        manifest: dict = {"active_version": 0, "versions": {}}
 
-        # Step 1: Generate English (or Telugu if English-disabled) audio and measure via FFprobe.
+        # Step 1: Generate reference language audio into audio_v1 and activate manifest cleanly.
         ref_lang, ref_label = languages[0]
+        v1_dir = _audio_version_dir(job_dir, active_version)
         with _jobs_lock:
             _jobs[job_id].update(message=f"Generating {ref_label} narration")
         audio_by_lang[ref_lang] = _synthesize_language_audio(
-            scenes, ref_lang, ref_label, job_dir, profiler=profiler
+            scenes,
+            ref_lang,
+            ref_label,
+            job_dir,
+            profiler=profiler,
+            version_dir=v1_dir,
+            is_candidate_attempt=False,
+        )
+        _activate_audio_version(
+            job_dir,
+            manifest,
+            active_version,
+            v1_dir,
+            audio_by_lang,
+            scenes,
+            require_physical_files=(generate_voice is _ORIGINAL_GENERATE_VOICE),
         )
         ref_total_dur = sum(audio_by_lang[ref_lang][1])
 
@@ -447,94 +938,100 @@ def _process_job(job_id: str, request: GenerateRequest):
             min_ok = target_dur * (1.0 - DURATION_TOLERANCE_RATIO)
             max_ok = target_dur * (1.0 + DURATION_TOLERANCE_RATIO)
             if ref_total_dur < min_ok:
-                adjustment_attempts.append({
+                attempt_meta = {
                     "attempt": len(adjustment_attempts) + 1,
                     "reference_language": ref_label,
                     "direction": "expand",
                     "initial_duration_seconds": round(ref_total_dur, 3),
                     "target_duration_seconds": target_dur,
                     "reason": "below_target_tolerance",
-                })
+                }
+                adjustment_attempts.append(attempt_meta)
                 with _jobs_lock:
                     _jobs[job_id].update(message="Expanding narration length toward target duration")
-                try:
-                    expanded = _call_duration_helper(
+                scenes, active_version = _run_atomic_adjustment_attempt(
+                    attempt_meta=attempt_meta,
+                    current_version=active_version,
+                    manifest=manifest,
+                    scenes=scenes,
+                    candidate_builder=lambda translation_report=None: _call_duration_helper(
                         expand_scenes_further,
                         scenes,
                         target_dur,
                         ref_total_dur,
                         require_telugu=request.generate_telugu,
                         profiler=profiler,
-                    )
-                    scenes = _normalize_planned_scenes(expanded, request)
-                    prev_paths, prev_durs, prev_texts, prev_timings = audio_by_lang[ref_lang]
-                    with _jobs_lock:
-                        _jobs[job_id].update(message=f"Re-generating {ref_label} narration")
-                    audio_by_lang[ref_lang] = _synthesize_language_audio(
-                        scenes,
-                        ref_lang,
-                        ref_label,
-                        job_dir,
-                        previous_texts=prev_texts,
-                        previous_paths=prev_paths,
-                        previous_durations=prev_durs,
-                        previous_timings=prev_timings,
-                        profiler=profiler,
-                    )
-                    adjustment_attempts[-1]["adjusted_duration_seconds"] = round(sum(audio_by_lang[ref_lang][1]), 3)
-                    adjustment_attempts[-1]["status"] = "completed"
-                except Exception as exc:
-                    adjustment_attempts[-1]["status"] = "failed"
-                    adjustment_attempts[-1]["error"] = str(exc)
-                    warnings.append(f"Duration adjustment pass did not complete ({exc}); keeping initial narration.")
+                        translation_report=translation_report,
+                    ),
+                    language=ref_lang,
+                    label=ref_label,
+                    job_dir=job_dir,
+                    request=request,
+                    audio_by_lang=audio_by_lang,
+                    translation_report=translation_report,
+                    warnings=warnings,
+                    failure_prefix="Duration adjustment pass did not complete",
+                    profiler=profiler,
+                )
             elif ref_total_dur > max_ok and ref_lang == "en" and any(s.get("expansion_en") for s in scenes):
-                adjustment_attempts.append({
+                attempt_meta = {
                     "attempt": len(adjustment_attempts) + 1,
                     "reference_language": ref_label,
                     "direction": "condense",
                     "initial_duration_seconds": round(ref_total_dur, 3),
                     "target_duration_seconds": target_dur,
                     "reason": "above_target_tolerance",
-                })
+                }
+                adjustment_attempts.append(attempt_meta)
                 with _jobs_lock:
                     _jobs[job_id].update(message="Tightening generated expansion toward target duration")
-                try:
-                    condensed = _call_duration_helper(
+                scenes, active_version = _run_atomic_adjustment_attempt(
+                    attempt_meta=attempt_meta,
+                    current_version=active_version,
+                    manifest=manifest,
+                    scenes=scenes,
+                    candidate_builder=lambda translation_report=None: _call_duration_helper(
                         condense_expansion_scenes,
                         scenes,
                         target_dur,
                         ref_total_dur,
                         require_telugu=request.generate_telugu,
                         profiler=profiler,
-                    )
-                    scenes = _normalize_planned_scenes(condensed, request)
-                    prev_paths, prev_durs, prev_texts, prev_timings = audio_by_lang[ref_lang]
-                    with _jobs_lock:
-                        _jobs[job_id].update(message=f"Re-generating {ref_label} narration")
-                    audio_by_lang[ref_lang] = _synthesize_language_audio(
-                        scenes,
-                        ref_lang,
-                        ref_label,
-                        job_dir,
-                        previous_texts=prev_texts,
-                        previous_paths=prev_paths,
-                        previous_durations=prev_durs,
-                        previous_timings=prev_timings,
-                        profiler=profiler,
-                    )
-                    adjustment_attempts[-1]["adjusted_duration_seconds"] = round(sum(audio_by_lang[ref_lang][1]), 3)
-                    adjustment_attempts[-1]["status"] = "completed"
-                except Exception as exc:
-                    adjustment_attempts[-1]["status"] = "failed"
-                    adjustment_attempts[-1]["error"] = str(exc)
-                    warnings.append(f"Duration condense pass did not complete ({exc}); keeping initial narration.")
+                        translation_report=translation_report,
+                    ),
+                    language=ref_lang,
+                    label=ref_label,
+                    job_dir=job_dir,
+                    request=request,
+                    audio_by_lang=audio_by_lang,
+                    translation_report=translation_report,
+                    warnings=warnings,
+                    failure_prefix="Duration condense pass did not complete",
+                    profiler=profiler,
+                )
 
-        # Step 3: Synthesize Telugu independently (when both requested) and apply Telugu overshoot guard.
+        # Step 3: Synthesize Telugu into active version dir and apply Telugu overshoot guard cleanly.
+        active_dir = _audio_version_dir(job_dir, active_version)
         for language, label in languages[1:]:
             with _jobs_lock:
                 _jobs[job_id].update(message=f"Generating {label} narration")
             audio_by_lang[language] = _synthesize_language_audio(
-                scenes, language, label, job_dir, profiler=profiler
+                scenes,
+                language,
+                label,
+                job_dir,
+                profiler=profiler,
+                version_dir=active_dir,
+                is_candidate_attempt=False,
+            )
+            _activate_audio_version(
+                job_dir,
+                manifest,
+                active_version,
+                active_dir,
+                audio_by_lang,
+                scenes,
+                require_physical_files=(generate_voice is _ORIGINAL_GENERATE_VOICE),
             )
 
         if (
@@ -546,41 +1043,46 @@ def _process_job(job_id: str, request: GenerateRequest):
             te_total_dur = sum(audio_by_lang["te"][1])
             max_ok = target_dur * (1.0 + DURATION_TOLERANCE_RATIO)
             if te_total_dur > max_ok and not all(is_scene_telugu_approved(s) for s in scenes):
-                adjustment_attempts.append({
+                attempt_meta = {
                     "attempt": len(adjustment_attempts) + 1,
                     "reference_language": "telugu",
                     "direction": "condense",
                     "initial_duration_seconds": round(te_total_dur, 3),
                     "target_duration_seconds": target_dur,
                     "reason": "above_target_tolerance",
-                })
+                }
+                adjustment_attempts.append(attempt_meta)
                 with _jobs_lock:
                     _jobs[job_id].update(message="Tightening Telugu phrasing toward target duration")
-                try:
-                    adjusted_te = _call_duration_helper(
+                scenes, active_version = _run_atomic_adjustment_attempt(
+                    attempt_meta=attempt_meta,
+                    current_version=active_version,
+                    manifest=manifest,
+                    scenes=scenes,
+                    candidate_builder=lambda translation_report=None: _call_duration_helper(
                         adjust_telugu_concise,
                         scenes,
                         profiler=profiler,
-                    )
-                    scenes = _normalize_planned_scenes(adjusted_te, request)
-                    prev_paths, prev_durs, prev_texts, prev_timings = audio_by_lang["te"]
-                    audio_by_lang["te"] = _synthesize_language_audio(
-                        scenes,
-                        "te",
-                        "telugu",
-                        job_dir,
-                        previous_texts=prev_texts,
-                        previous_paths=prev_paths,
-                        previous_durations=prev_durs,
-                        previous_timings=prev_timings,
-                        profiler=profiler,
-                    )
-                    adjustment_attempts[-1]["adjusted_duration_seconds"] = round(sum(audio_by_lang["te"][1]), 3)
-                    adjustment_attempts[-1]["status"] = "completed"
-                except Exception as exc:
-                    adjustment_attempts[-1]["status"] = "failed"
-                    adjustment_attempts[-1]["error"] = str(exc)
-                    warnings.append(f"Telugu phrasing adjustment did not complete ({exc}); keeping initial Telugu audio.")
+                        translation_report=translation_report,
+                    ),
+                    language="te",
+                    label="telugu",
+                    job_dir=job_dir,
+                    request=request,
+                    audio_by_lang=audio_by_lang,
+                    translation_report=translation_report,
+                    warnings=warnings,
+                    failure_prefix="Telugu phrasing adjustment did not complete",
+                    profiler=profiler,
+                )
+
+        _verify_render_consistency(
+            scenes,
+            audio_by_lang,
+            languages,
+            job_dir=job_dir,
+            active_version=active_version,
+        )
 
         actual_en_durations = audio_by_lang["en"][1] if "en" in audio_by_lang else None
         actual_te_durations = audio_by_lang["te"][1] if "te" in audio_by_lang else None
@@ -603,9 +1105,24 @@ def _process_job(job_id: str, request: GenerateRequest):
                 _jobs[job_id].update(message=f"Rendering {label} video")
             output_path = job_dir / f"{label}.mp4"
             ass_path = job_dir / f"{label}.ass"
-            render_scenes = _prepare_render_scenes(scenes, language)
-            audio_paths, audio_durs, _, raw_boundaries = audio_by_lang[language]
+            render_scenes = _prepare_render_scenes(scenes, language, warnings=warnings)
+            audio_paths, audio_durs, synth_texts, raw_boundaries = audio_by_lang[language]
             caption_plan = build_video_captions(render_scenes, audio_durs, raw_boundaries, language)
+            # Verify caption cue source words match storyboard & synthesized narration before rendering.
+            for sc_idx, (scene_item, synth_text, sc_timing) in enumerate(
+                zip(render_scenes, synth_texts, caption_plan.scene_timings),
+                start=1,
+            ):
+                caption_words = [c.text for c in sc_timing.cues]
+                expected_words = str(synth_text).split()
+                if caption_words != expected_words:
+                    raise RuntimeError(
+                        f"Caption source word mismatch in {label} scene {sc_idx}: "
+                        f"{caption_words!r} != {expected_words!r}"
+                    )
+                nar_field = "narration_en" if language == "en" else "narration_te"
+                if str(scene_item.get(nar_field) or "") != str(synth_text):
+                    raise RuntimeError(f"Storyboard mismatch before render in {label} scene {sc_idx}")
             # Ensure standalone ASS artifact is always written even when render_video is mocked in tests.
             write_bilingual_ass(render_scenes, audio_durs, ass_path, caption_plan=caption_plan)
             t0_ren = time.perf_counter()
@@ -627,13 +1144,20 @@ def _process_job(job_id: str, request: GenerateRequest):
                 "within_tolerance": eval_info["within_tolerance"],
                 "deviation_seconds": eval_info["deviation_seconds"],
                 "caption_strategy": caption_plan.strategy,
+                "caption_reconstructed": caption_plan.reconstructed,
+                "caption_actual_cue_count": caption_plan.actual_cue_count,
+                "caption_interpolated_cue_count": caption_plan.interpolated_cue_count,
                 "caption_ass_file": ass_path.name,
                 "caption_cue_count": len(caption_plan.cues),
+                "audio_version": active_version,
                 "download_url": f"/jobs/{job_id}/download/{label}.mp4",
                 "filename": f"{label}.mp4",
             }
             captions_meta[label] = {
                 "strategy": caption_plan.strategy,
+                "reconstructed": caption_plan.reconstructed,
+                "actual_cue_count": caption_plan.actual_cue_count,
+                "interpolated_cue_count": caption_plan.interpolated_cue_count,
                 "ass_file": ass_path.name,
                 "cue_count": len(caption_plan.cues),
                 "phrase_count": len(caption_plan.phrases),
@@ -641,8 +1165,11 @@ def _process_job(job_id: str, request: GenerateRequest):
                     {
                         "scene_number": st.scene_number,
                         "strategy": st.strategy,
+                        "reconstructed": st.reconstructed,
                         "raw_event_count": st.raw_event_count,
                         "valid_event_count": st.valid_event_count,
+                        "actual_cue_count": st.actual_cue_count,
+                        "interpolated_cue_count": st.interpolated_cue_count,
                     }
                     for st in caption_plan.scene_timings
                 ],
@@ -665,6 +1192,9 @@ def _process_job(job_id: str, request: GenerateRequest):
             translation_report=translation_report,
             warnings=warnings,
         )
+
+        # Clean up superseded audio_v* folders only after rendering and storyboard save finish.
+        _cleanup_obsolete_audio_versions(job_dir, active_version)
 
         with _jobs_lock:
             _jobs[job_id].update(
@@ -691,6 +1221,7 @@ def _process_job(job_id: str, request: GenerateRequest):
         with _jobs_lock:
             _jobs[job_id].update(status="failed", message="Video generation failed", error=str(exc))
 
+
 @app.post("/generate")
 def generate(request: GenerateRequest):
     job_id = str(uuid4())
@@ -706,8 +1237,13 @@ def generate(request: GenerateRequest):
             "error": None,
             "warnings": [],
         }
-    Thread(target=_process_job, args=(job_id, request), daemon=True).start()
-    return {"job_id": job_id, "status": "queued", "message": "Generation started", "outputs": {}}
+    try:
+        _enqueue_job(job_id, request)
+    except Exception:
+        with _jobs_lock:
+            _jobs.pop(job_id, None)
+        raise
+    return {"job_id": job_id, "status": "queued", "message": "Job queued", "outputs": {}}
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str):

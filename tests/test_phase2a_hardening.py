@@ -200,7 +200,7 @@ def test_bidirectional_overshoot_condense_preserves_source_and_skips_duplicate_t
         main,
         "adjust_telugu_concise",
         lambda sc, profiler=None: [
-            {**s, "narration_te": "సమాజాన్ని దయ మారుస్తుంది. ఆప్యాయత పెరుగుతుంది."}
+            {**s, "narration_te": "సమాజాన్ని చిన్న దయ మారుస్తుంది. ప్రతి రోజు ఆప్యాయత మరియు నమ్మకం పెరుగుతుంది."}
             for s in sc
         ],
     )

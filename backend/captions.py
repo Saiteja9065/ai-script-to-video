@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import math
 from pathlib import Path
 import re
@@ -26,6 +27,7 @@ from backend.config import (
     VIDEO_HEIGHT,
     VIDEO_WIDTH,
 )
+from backend.text_segmentation import split_sentences
 
 # Edge TTS WordBoundary offset/duration ticks are measured in 100-nanosecond units.
 TICKS_PER_SECOND = 10_000_000
@@ -39,7 +41,6 @@ SceneTimingStrategy = Literal[
 ]
 
 _TELUGU_RE = re.compile(r"[\u0C00-\u0C7F]")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
 _PHRASE_PAUSE_THRESHOLD_SEC = 0.35
 _MID_PHRASE_PAUSE_TAG_THRESHOLD_CS = 10
 
@@ -62,6 +63,7 @@ class WordCue:
     end_sec: float
     source: CueSource = "word_boundary"
     scene_number: int = 1
+    is_interpolated: bool = False
 
     @property
     def duration_sec(self) -> float:
@@ -89,6 +91,9 @@ class SceneCaptionTiming:
     strategy: SceneTimingStrategy
     raw_event_count: int = 0
     valid_event_count: int = 0
+    actual_cue_count: int = 0
+    interpolated_cue_count: int = 0
+    reconstructed: bool = False
 
 
 @dataclass(slots=True)
@@ -100,6 +105,9 @@ class VideoCaptionPlan:
     cues: list[WordCue]
     phrases: list[CaptionPhrase]
     scene_timings: list[SceneCaptionTiming]
+    actual_cue_count: int = 0
+    interpolated_cue_count: int = 0
+    reconstructed: bool = False
 
 
 def format_ass_time(seconds: float) -> str:
@@ -151,6 +159,28 @@ def measure_text_width_px(text: str, font_size: int, *, is_telugu: bool, font_pa
     return len(clean) * font_size * avg_glyph_ratio
 
 
+def _greedy_wrap_lines(
+    words: list[str],
+    font_size: int,
+    *,
+    is_telugu: bool,
+    max_width_px: int,
+    font_path: str | None = None,
+) -> list[str]:
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip() if current else word
+        if not current or measure_text_width_px(candidate, font_size, is_telugu=is_telugu, font_path=font_path) <= max_width_px:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
 def fit_headline_layout(
     text: str,
     *,
@@ -190,6 +220,20 @@ def fit_headline_layout(
             if best_split is not None:
                 return f"{escape_ass_text(best_split[1])}\\N{escape_ass_text(best_split[2])}", size
 
+        if max_lines >= 3 and len(words) >= 3:
+            wrapped = _greedy_wrap_lines(
+                words,
+                size,
+                is_telugu=is_telugu,
+                max_width_px=max_width_px,
+                font_path=font_path,
+            )
+            if len(wrapped) <= max_lines and all(
+                measure_text_width_px(ln, size, is_telugu=is_telugu, font_path=font_path) <= max_width_px
+                for ln in wrapped
+            ):
+                return "\\N".join(escape_ass_text(ln) for ln in wrapped), size
+
     return None
 
 
@@ -219,7 +263,7 @@ def _generate_fallback_cues(
     if not cleaned:
         return [], "proportional_fallback"
 
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()] if prefer_sentence_split else [cleaned]
+    sentences = [s.strip() for s in split_sentences(cleaned) if s.strip()] if prefer_sentence_split else [cleaned]
     if not sentences:
         sentences = [cleaned]
 
@@ -250,6 +294,7 @@ def _generate_fallback_cues(
                 end_sec=round(w_end, 4),
                 source=source,
                 scene_number=scene_number,
+                is_interpolated=True,
             ))
             word_cursor = w_end
         sent_cursor = max(sent_cursor, word_cursor)
@@ -285,6 +330,42 @@ def _reattach_display_punctuation(cues: list[WordCue], narration_text: str) -> l
     return updated
 
 
+def _norm_caption_token(token: str) -> str:
+    """Normalize a word token for order-preserving comparison without stripping Indic letters."""
+    return re.sub(r"^[^\w\u0C00-\u0C7F]+|[^\w\u0C00-\u0C7F]+$", "", str(token or "").strip()).casefold()
+
+
+def _fill_gap_cues(
+    missing_words: list[str],
+    gap_start: float,
+    gap_end: float,
+    *,
+    scene_number: int,
+    fallback_source: CueSource = "proportional_fallback",
+) -> list[WordCue]:
+    if not missing_words:
+        return []
+    span = max(0.01 * len(missing_words), gap_end - gap_start)
+    weights = [max(1, len(re.sub(r"[^\w\u0C00-\u0C7F]+", "", w)) or len(w)) for w in missing_words]
+    total_w = sum(weights)
+    cursor = gap_start
+    cues: list[WordCue] = []
+    for idx, (word, w) in enumerate(zip(missing_words, weights)):
+        is_last = idx == len(missing_words) - 1
+        end = gap_end if is_last else min(gap_end, cursor + span * (w / total_w))
+        end = max(cursor + 0.01, end)
+        cues.append(WordCue(
+            text=word,
+            start_sec=round(cursor, 4),
+            end_sec=round(end, 4),
+            source=fallback_source,
+            scene_number=scene_number,
+            is_interpolated=True,
+        ))
+        cursor = end
+    return cues
+
+
 def normalize_scene_word_boundaries(
     narration_text: str,
     audio_duration_sec: float,
@@ -292,7 +373,11 @@ def normalize_scene_word_boundaries(
     *,
     scene_number: int = 1,
 ) -> SceneCaptionTiming:
-    """Convert raw Edge TTS 100ns WordBoundary events into validated monotonic scene-relative cues."""
+    """Convert raw Edge TTS 100ns WordBoundary events into validated monotonic scene-relative cues.
+
+    Preserves 100% of source words in exact source order, detects dropped/duplicated/reordered
+    boundary tokens via sequence alignment, and downgrades timing strategy cleanly when incomplete.
+    """
     duration = max(0.1, float(audio_duration_sec))
     cleaned_text = str(narration_text or "").strip()
     source_words = [w for w in cleaned_text.split() if w.strip()]
@@ -330,69 +415,138 @@ def normalize_scene_word_boundaries(
             strategy=fb_source,
             raw_event_count=len(word_events),
             valid_event_count=0,
+            actual_cue_count=0,
+            interpolated_cue_count=len(fallback_cues),
+            reconstructed=bool(fallback_cues),
         )
 
-    # Repair out-of-order / non-monotonic timestamps cleanly without dropping events.
+    # Sort accepted events by timestamp so out-of-order array delivery can recover if timestamps match source.
     if any(accepted[i].start_sec < accepted[i - 1].start_sec for i in range(1, len(accepted))):
         accepted.sort(key=lambda c: (c.start_sec, c.end_sec))
 
-    monotonic: list[WordCue] = []
-    prev_end = 0.0
-    for cue in accepted:
-        orig_dur = max(0.02, cue.duration_sec)
-        start_s = max(prev_end, cue.start_sec)
-        if start_s >= duration:
-            start_s = max(0.0, duration - 0.02)
-        end_s = min(duration, max(start_s + 0.02, start_s + orig_dur))
-        # Clamp prior cue overlap cleanly if start_s shifted slightly below prev_end near clip tail.
-        if monotonic and start_s < monotonic[-1].end_sec:
-            monotonic[-1].end_sec = round(max(monotonic[-1].start_sec + 0.01, start_s), 4)
-        monotonic.append(WordCue(
-            text=cue.text,
-            start_sec=round(start_s, 4),
-            end_sec=round(end_s, 4),
-            source="word_boundary",
-            scene_number=scene_number,
-        ))
-        prev_end = monotonic[-1].end_sec
-
-    expected_min = max(1, int(math.floor(len(source_words) * 0.70))) if source_words else 1
-    last_end = monotonic[-1].end_sec if monotonic else 0.0
-    missing_count = max(0, len(source_words) - len(monotonic))
-    large_trailing_gap = (duration - last_end) > 1.5 and missing_count >= 1
-
-    if source_words and (len(monotonic) < expected_min or large_trailing_gap):
-        # Partial coverage: keep valid WordBoundary cues and fill uncovered trailing words via fallback.
-        if missing_count >= 1 and last_end < duration - 0.05:
-            remaining_text = " ".join(source_words[len(monotonic):])
-            tail_start = min(duration - 0.05, last_end + 0.04)
-            tail_cues, _ = _generate_fallback_cues(
-                remaining_text,
-                tail_start,
-                duration,
-                scene_number=scene_number,
-                prefer_sentence_split=True,
-            )
-            combined = monotonic + tail_cues
-        else:
-            combined = monotonic
+    if not source_words:
         return SceneCaptionTiming(
             scene_number=scene_number,
             audio_duration_sec=duration,
-            cues=combined,
-            strategy="partial_word_fallback",
+            cues=[],
+            strategy="proportional_fallback",
             raw_event_count=len(word_events),
-            valid_event_count=len(monotonic),
+            valid_event_count=0,
+            actual_cue_count=0,
+            interpolated_cue_count=0,
+            reconstructed=False,
         )
 
-    final_cues = _reattach_display_punctuation(monotonic, cleaned_text)
+    src_norm = [_norm_caption_token(w) for w in source_words]
+    evt_norm = [_norm_caption_token(c.text) for c in accepted]
+
+    matcher = SequenceMatcher(None, src_norm, evt_norm, autojunk=False)
+    matched_events: dict[int, WordCue] = {}
+    for tag, i1, i2, j1, _j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                matched_events[i1 + offset] = accepted[j1 + offset]
+
+    matched_count = len(matched_events)
+    if matched_count == 0:
+        fallback_cues, fb_source = _generate_fallback_cues(
+            cleaned_text, 0.0, duration, scene_number=scene_number, prefer_sentence_split=True
+        )
+        return SceneCaptionTiming(
+            scene_number=scene_number,
+            audio_duration_sec=duration,
+            cues=fallback_cues,
+            strategy=fb_source,
+            raw_event_count=len(word_events),
+            valid_event_count=0,
+            actual_cue_count=0,
+            interpolated_cue_count=len(fallback_cues),
+            reconstructed=bool(fallback_cues),
+        )
+
+    # Check if timeline alignment had missing words, duplicate/extra tokens, or large trailing gaps.
+    has_missing_words = matched_count < len(source_words)
+    has_extra_or_duplicate_tokens = len(accepted) != matched_count
+    fb_type: CueSource = "sentence_fallback" if len(split_sentences(cleaned_text)) >= 2 else "proportional_fallback"
+
+    # Reconstruct 100% of source words in exact source order with strictly monotonic [0, duration] timestamps.
+    reconstructed: list[WordCue] = []
+    idx = 0
+    while idx < len(source_words):
+        if idx in matched_events:
+            ev_cue = matched_events[idx]
+            prev_end = reconstructed[-1].end_sec if reconstructed else 0.0
+            orig_dur = max(0.02, ev_cue.duration_sec)
+            start_s = max(prev_end, ev_cue.start_sec)
+            if start_s >= duration:
+                start_s = max(prev_end, duration - 0.02)
+            end_s = min(duration, max(start_s + 0.01, start_s + orig_dur))
+            reconstructed.append(WordCue(
+                text=source_words[idx],
+                start_sec=round(start_s, 4),
+                end_sec=round(end_s, 4),
+                source="word_boundary",
+                scene_number=scene_number,
+            ))
+            idx += 1
+            continue
+
+        # Collect contiguous run of missing source words and interpolate between surrounding matched bounds.
+        run_start = idx
+        while idx < len(source_words) and idx not in matched_events:
+            idx += 1
+        missing_slice = source_words[run_start:idx]
+
+        gap_start = reconstructed[-1].end_sec if reconstructed else 0.0
+        if idx < len(source_words):
+            gap_end = max(gap_start + 0.01 * len(missing_slice), matched_events[idx].start_sec)
+        else:
+            gap_end = duration
+        gap_end = min(duration, gap_end)
+        if gap_end <= gap_start:
+            gap_start = max(0.0, gap_end - 0.01 * len(missing_slice))
+
+        reconstructed.extend(_fill_gap_cues(
+            missing_slice,
+            gap_start,
+            gap_end,
+            scene_number=scene_number,
+            fallback_source=fb_type,
+        ))
+
+    # Final pass ensuring strict monotonicity, zero overlaps, and exact duration bounds across all source words.
+    prev_end = 0.0
+    total_cues = len(reconstructed)
+    for pos, cue in enumerate(reconstructed):
+        remaining = total_cues - pos - 1
+        max_start = max(0.0, duration - 0.01 * (remaining + 1))
+        cue.start_sec = round(min(max_start, max(prev_end, cue.start_sec)), 4)
+        min_end = min(duration, cue.start_sec + 0.01)
+        if pos == total_cues - 1 and has_missing_words and cue.source != "word_boundary":
+            cue.end_sec = round(max(min_end, duration), 4)
+        else:
+            max_end = max(min_end, duration - 0.01 * remaining)
+            cue.end_sec = round(min(max_end, max(min_end, cue.end_sec)), 4)
+        prev_end = cue.end_sec
+
+    last_end = reconstructed[-1].end_sec if reconstructed else 0.0
+    large_trailing_gap = (duration - last_end) > 1.5 and has_missing_words
+    reconstructed_flag = bool(has_missing_words or has_extra_or_duplicate_tokens or large_trailing_gap)
+    strategy: SceneTimingStrategy = (
+        "partial_word_fallback" if reconstructed_flag else "word_boundary"
+    )
+    actual_count = sum(1 for c in reconstructed if not c.is_interpolated)
+    interpolated_count = sum(1 for c in reconstructed if c.is_interpolated)
     return SceneCaptionTiming(
         scene_number=scene_number,
         audio_duration_sec=duration,
-        cues=final_cues,
-        strategy="word_boundary",
+        cues=reconstructed,
+        strategy=strategy,
         raw_event_count=len(word_events),
-        valid_event_count=len(final_cues),
+        valid_event_count=matched_count,
+        actual_cue_count=actual_count,
+        interpolated_cue_count=interpolated_count,
+        reconstructed=reconstructed_flag,
     )
 
 
@@ -506,6 +660,7 @@ def build_video_captions(
                 end_sec=round(min(cursor_sec + duration, cursor_sec + cue.end_sec), 4),
                 source=cue.source,
                 scene_number=scene_result.scene_number,
+                is_interpolated=cue.is_interpolated,
             ))
         cursor_sec += duration
 
@@ -525,6 +680,9 @@ def build_video_captions(
         cues=global_cues,
         phrases=phrases,
         scene_timings=scene_timings,
+        actual_cue_count=sum(st.actual_cue_count for st in scene_timings),
+        interpolated_cue_count=sum(st.interpolated_cue_count for st in scene_timings),
+        reconstructed=any(st.reconstructed for st in scene_timings),
     )
 
 
@@ -593,6 +751,23 @@ def write_bilingual_ass(
             is_te = lang == "te" or bool(_TELUGU_RE.search(headline))
             default_size = HEADLINE_MAX_FONT_SIZE_TE if is_te else HEADLINE_MAX_FONT_SIZE_EN
             fitted = fit_headline_layout(headline, is_telugu=is_te, max_font=default_size)
+            if fitted is None and is_te and scene.get("headline_te_approved"):
+                # Preserve approved Telugu headline text verbatim using adaptive font/multi-line layout.
+                fitted = fit_headline_layout(
+                    headline,
+                    is_telugu=True,
+                    min_font=24,
+                    max_font=default_size,
+                    max_lines=4,
+                )
+                if fitted is None:
+                    wrapped = _greedy_wrap_lines(
+                        headline.split(),
+                        24,
+                        is_telugu=True,
+                        max_width_px=HEADLINE_MAX_WIDTH_PX,
+                    )
+                    fitted = ("\\N".join(escape_ass_text(ln) for ln in wrapped), 24)
             if fitted is not None:
                 fitted_text, fitted_size = fitted
                 style = "HeadlineTE" if is_te else "HeadlineEN"

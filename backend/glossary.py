@@ -83,12 +83,45 @@ def format_glossary_prompt_block(
     )
 
 
-def _sub_with_suffix(pattern: str, target_te: str, text: str, *, flags: int = 0) -> str:
+_GLOSSARY_BY_KEY: dict[str, str] = {entry.term_en.lower(): entry.preferred_te for entry in FINANCIAL_GLOSSARY}
+
+
+def _glossary_term(term_en: str, fallback: str = "") -> str:
+    return _GLOSSARY_BY_KEY.get(term_en.lower(), fallback)
+
+
+def _sub_with_suffix(
+    pattern: str,
+    target_te: str,
+    text: str,
+    *,
+    flags: int = 0,
+    term_en: str = "",
+    scene_number: int | None = None,
+    field: str = "",
+    stage: str = "",
+    operations: list[dict] | None = None,
+) -> str:
     compiled = re.compile(f"{_LEAD_BOUNDARY}(?:{pattern}){_SUFFIX_CAPTURE}", flags=flags)
 
     def _repl(match: re.Match[str]) -> str:
+        original = match.group(0)
         suffix = match.group(1) or ""
-        return f"{target_te}{suffix}"
+        replaced = f"{target_te}{suffix}"
+        if operations is not None and replaced != original:
+            entry: dict = {
+                "term_en": term_en,
+                "original": original,
+                "normalized": replaced,
+            }
+            if scene_number is not None:
+                entry["scene_number"] = int(scene_number)
+            if field:
+                entry["field"] = field
+            if stage:
+                entry["stage"] = stage
+            operations.append(entry)
+        return replaced
 
     return compiled.sub(_repl, text)
 
@@ -98,11 +131,16 @@ def normalize_telugu_terminology(
     source_en: str = "",
     *,
     glossary: Iterable[GlossaryEntry] | None = None,
+    scene_number: int | None = None,
+    field: str = "",
+    stage: str = "",
+    operations: list[dict] | None = None,
 ) -> str:
     """Normalize machine-generated Telugu financial terms using token boundaries and English context.
 
-    Intentionally avoids blind substring replacement inside unrelated Telugu words and never
-    alters terms unless the English source or exact token boundary warrants normalization.
+    Restricted strictly to safe acronym, spelling, and transliteration variants derived from
+    FINANCIAL_GLOSSARY so unrelated words, borrower/lender roles, and rate vs loan distinctions
+    are never semantically altered or inverted.
     """
     text = str(text_te or "").strip()
     if not text:
@@ -110,73 +148,207 @@ def normalize_telugu_terminology(
 
     src_lower = str(source_en or "").lower()
     out = text
+    op_kw = {
+        "scene_number": scene_number,
+        "field": field,
+        "stage": stage,
+        "operations": operations,
+    }
 
-    # Safe acronym/transliteration normalization with strict token boundaries.
-    if not source_en or "rbi" in src_lower:
-        out = _sub_with_suffix(r"RBI|ఆర్[\u200C\u200D\s]*బి[\u200C\u200D\s]*ఐ|ఆర్బీఐ", "ఆర్‌బీఐ", out)
+    def _has(term_pattern: str) -> bool:
+        return (not source_en) or bool(re.search(term_pattern, src_lower))
 
-    if not source_en or "emi" in src_lower:
+    # Safe acronym/transliteration normalization with strict English & Telugu word boundaries.
+    if _has(r"(?<![a-z0-9])rbi(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"RBI|ఆర్[\u200C\u200D\s]*బి[\u200C\u200D\s]*ఐ|ఆర్బీఐ",
+            _glossary_term("RBI", "ఆర్‌బీఐ"),
+            out,
+            term_en="RBI",
+            **op_kw,
+        )
+
+    if _has(r"(?<![a-z0-9])emis?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"EMI|ఎమ్[\u200C\u200D\s]*ఐ|ఎం[\u200C\u200D\s]*ఐ|ఇఎమ్[\u200C\u200D\s]*ఐ|ఇఎంఐ|ఈఎమ్ఐ",
-            "ఈఎంఐ",
+            _glossary_term("EMI", "ఈఎంఐ"),
             out,
+            term_en="EMI",
+            **op_kw,
         )
 
-    if not source_en or "mclr" in src_lower:
+    if _has(r"(?<![a-z0-9])mclr(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"MCLR|ఎం[\u200C\u200D\s]*సీ[\u200C\u200D\s]*ఎల్[\u200C\u200D\s]*ఆర్|ఎంఎల్ఆర్|ఎంసీఎల్‌ఆర్",
-            "ఎంసీఎల్ఆర్",
+            _glossary_term("MCLR", "ఎంసీఎల్ఆర్"),
             out,
+            term_en="MCLR",
+            **op_kw,
         )
 
-    if not source_en or "repo" in src_lower:
-        out = _sub_with_suffix(r"రిపో\s+రేటు|రిపో\s+రేట్|రెపో\s+రేట్", "రెపో రేటు", out)
-
-    if not source_en or "basis point" in src_lower:
-        out = _sub_with_suffix(r"బేసిస్\s+పాయింట్స్", "బేసిస్ పాయింట్లు", out)
-
-    if not source_en or "benchmark" in src_lower:
-        out = _sub_with_suffix(r"బెంచ్\s*మార్కెట్|బెంచ్\s*మార్క్", "బెంచ్‌మార్క్", out)
-
-    if not source_en or "reset date" in src_lower:
-        out = _sub_with_suffix(r"రీసెట్\s+డేట్|రిసెట్\s+డేట్", "రీసెట్ తేదీ", out)
-
-    if not source_en or "home loan" in src_lower or "home-loan" in src_lower:
-        out = _sub_with_suffix(r"ఇంటి\s+లోను|ఇంటి\s+లోన్|హోమ్\s+లోన్|హోం\s+లోన్", "గృహ రుణం", out)
-
-    if not source_en or "floating" in src_lower:
+    if _has(r"(?<![a-z0-9])repo(?:\s+rate)?(?![a-z0-9])"):
         out = _sub_with_suffix(
-            r"ఫ్లాటింగ్\s+రేటు(?:\s+(?:గృహ\s+రుణం|ఇంటి\s+లోను|లోన్))?|ఫ్లోటింగ్\s+రేటు(?:\s+లోన్)?|ఫ్లాటింగ్\s+రేట్\s+లోన్",
-            "ఫ్లోటింగ్ వడ్డీ రేటు రుణం",
+            r"రిపో\s+రేటు|రిపో\s+రేట్|రెపో\s+రేట్",
+            _glossary_term("Repo rate", "రెపో రేటు"),
             out,
+            term_en="Repo rate",
+            **op_kw,
         )
 
-    if not source_en or "fixed-rate" in src_lower or "fixed rate" in src_lower:
+    if _has(r"(?<![a-z0-9])basis\s+points?(?![a-z0-9])"):
         out = _sub_with_suffix(
-            r"ఫిక్స్డ్\s+రేట్\s+లోన్|ఫిక్స్డ్\s+రేటు\s+లోన్|ఫిక్స్డ్\s+రేట్",
-            "స్థిర వడ్డీ రేటు రుణం",
+            r"బేసిస్\s+పాయింట్స్",
+            _glossary_term("Basis points", "బేసిస్ పాయింట్లు"),
             out,
+            term_en="Basis points",
+            **op_kw,
         )
 
-    if "repayment" in src_lower:
-        # Correct known Ollama mistranslation ("చొరబాటు" = infiltration) back to repayment period.
-        out = _sub_with_suffix(r"చొరబాటు\s+కాలా(?:న్ని|నికి)?|చొరబాటు\s+కాలం?", "రుణ చెల్లింపు కాలవ్యవధి", out)
+    if _has(r"(?<![a-z0-9])benchmarks?(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"బెంచ్\s*మార్కెట్|బెంచ్\s*మార్క్",
+            _glossary_term("Benchmark", "బెంచ్‌మార్క్"),
+            out,
+            term_en="Benchmark",
+            **op_kw,
+        )
 
-    if "borrower" in src_lower and "not every borrower" in src_lower:
-        out = re.sub(r"అన్ని\s+[ఋర]ుణదాతలు", "ప్రతి రుణగ్రహీత", out)
-    elif "borrower" in src_lower and "lender" not in src_lower:
-        out = _sub_with_suffix(r"[ఋర]ుణదాత(?:లు)?", "రుణగ్రహీత", out)
+    if _has(r"(?<![a-z0-9])reset\s+dates?(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"రీసెట్\s+డేట్|రిసెట్\s+డేట్",
+            _glossary_term("Reset date", "రీసెట్ తేదీ"),
+            out,
+            term_en="Reset date",
+            **op_kw,
+        )
 
-    if not source_en or "interest cost" in src_lower:
-        out = _sub_with_suffix(r"వడ్డీ\s+ఖర్చులు", "వడ్డీ ఖర్చు", out)
+    if _has(r"(?<![a-z0-9])home[-\s]loans?(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"ఇంటి\s+లోను|ఇంటి\s+లోన్|హోమ్\s+లోన్|హోం\s+లోన్",
+            _glossary_term("Home loan", "గృహ రుణం"),
+            out,
+            term_en="Home loan",
+            **op_kw,
+        )
 
-    if not source_en or "total interest" in src_lower:
-        out = _sub_with_suffix(r"మొత్తం\s+వడ్డీలు", "మొత్తం వడ్డీ", out)
+    # Never rewrite a rate into a loan: only normalize explicit loan forms when loan noun is present.
+    if _has(r"(?<![a-z0-9])floating(?:[-\s]+(?:interest\s+)?rate)?\s+(?:home\s+)?loans?(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"ఫ్లాటింగ్\s+(?:వడ్డీ\s+)?రేటు\s+(?:గృహ\s+రుణం|ఇంటి\s+లోను|లోన్|రుణం)|ఫ్లోటింగ్\s+(?:వడ్డీ\s+)?రేటు\s+(?:గృహ\s+రుణం|లోన్|లోను)|ఫ్లాటింగ్\s+రేట్\s+లోన్",
+            _glossary_term("Floating-rate loan", "ఫ్లోటింగ్ వడ్డీ రేటు రుణం"),
+            out,
+            term_en="Floating-rate loan",
+            **op_kw,
+        )
+    elif _has(r"(?<![a-z0-9])floating\s+rates?(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"ఫ్లాటింగ్\s+రేటు|ఫ్లాటింగ్\s+రేట్|ఫ్లోటింగ్\s+రేట్",
+            "ఫ్లోటింగ్ వడ్డీ రేటు",
+            out,
+            term_en="Floating rate",
+            **op_kw,
+        )
 
-    # Support any custom glossary overrides matching exact source terms cleanly.
+    if _has(r"(?<![a-z0-9])fixed[-\s]+(?:interest\s+)?rate\s+(?:home\s+)?loans?(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"ఫిక్స్డ్\s+రేట్\s+లోన్|ఫిక్స్డ్\s+రేటు\s+లోన్|ఫిక్స్డ్\s+(?:వడ్డీ\s+)?రేటు\s+(?:రుణం|లోను)",
+            _glossary_term("Fixed-rate loan", "స్థిర వడ్డీ రేటు రుణం"),
+            out,
+            term_en="Fixed-rate loan",
+            **op_kw,
+        )
+    elif _has(r"(?<![a-z0-9])fixed[-\s]rates?(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"ఫిక్స్డ్\s+రేట్|ఫిక్స్డ్\s+రేటు",
+            "స్థిర వడ్డీ రేటు",
+            out,
+            term_en="Fixed rate",
+            **op_kw,
+        )
+
+    # Safe inflection/variant normalization only (never rewrite semantically distinct roles like lender <-> borrower).
+    if _has(r"(?<![a-z0-9])interest\s+costs?(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"వడ్డీ\s+ఖర్చులు",
+            _glossary_term("Interest cost", "వడ్డీ ఖర్చు"),
+            out,
+            term_en="Interest cost",
+            **op_kw,
+        )
+
+    if _has(r"(?<![a-z0-9])total\s+interest(?![a-z0-9])"):
+        out = _sub_with_suffix(
+            r"మొత్తం\s+వడ్డీలు",
+            _glossary_term("Total interest", "మొత్తం వడ్డీ"),
+            out,
+            term_en="Total interest",
+            **op_kw,
+        )
+
+    # Support any custom glossary overrides matching exact ASCII acronyms/tokens cleanly.
     if glossary is not None:
         for entry in glossary:
             if _term_matches_english(entry.term_en, src_lower) and re.fullmatch(r"[A-Za-z0-9-]+", entry.term_en):
-                out = _sub_with_suffix(re.escape(entry.term_en), entry.preferred_te, out, flags=re.IGNORECASE)
+                out = _sub_with_suffix(
+                    re.escape(entry.term_en),
+                    entry.preferred_te,
+                    out,
+                    flags=re.IGNORECASE,
+                    term_en=entry.term_en,
+                    **op_kw,
+                )
 
     return re.sub(r"\s{2,}", " ", out).strip()
+
+
+_GLOSSARY_VALIDATION_STEMS: dict[str, tuple[str, ...]] = {
+    "rbi": ("ఆర్‌బీఐ",),
+    "repo rate": ("రెపో రేటు", "రెపో రేట్", "రెపో"),
+    "emi": ("ఈఎంఐ",),
+    "mclr": ("ఎంసీఎల్ఆర్",),
+    "basis points": ("బేసిస్ పాయింట్",),
+    "floating-rate loan": ("ఫ్లోటింగ్ వడ్డీ", "ఫ్లోటింగ్ రుణ", "ఫ్లోటింగ్"),
+    "fixed-rate loan": ("స్థిర వడ్డీ", "స్థిర రుణ"),
+    "benchmark": ("బెంచ్‌మార్క్",),
+    "reset date": ("రీసెట్ తేదీ",),
+    "home loan": ("గృహ రుణ", "గృహరుణ"),
+    "borrower": ("రుణగ్రహీత",),
+    "repayment period": ("రుణ చెల్లింపు", "కాలవ్యవధి"),
+    "interest cost": ("వడ్డీ ఖర్చు",),
+    "total interest": ("మొత్తం వడ్డీ",),
+}
+
+
+def validate_telugu_glossary_compliance(
+    narration_en: str,
+    narration_te: str,
+    *,
+    source_en: str = "",
+    glossary: Iterable[GlossaryEntry] | None = None,
+) -> tuple[bool, str]:
+    """Validate that required FINANCIAL_GLOSSARY terms and roles are preserved cleanly in Telugu."""
+    en = str(narration_en or "").strip()
+    te = str(narration_te or "").strip()
+    if not en or not te:
+        return True, "ok"
+
+    en_lower = en.lower()
+    if "చొరబాటు" in te:
+        return False, "glossary_hallucination_infiltration"
+    if "borrower" in en_lower and "lender" not in en_lower and re.search(r"[ఋర]ుణదాత", te):
+        return False, "glossary_semantic_role_reversal_borrower_lender"
+
+    active = tuple(glossary) if glossary is not None else FINANCIAL_GLOSSARY
+    strict_src_lower = (str(source_en or "").strip() or en).lower()
+    for entry in active:
+        key = entry.term_en.lower()
+        check_target_lower = strict_src_lower if key == "borrower" else en_lower
+        if not _term_matches_english(entry.term_en, check_target_lower) and not (
+            key == "borrower" and re.search(r"\bborrowers?\b", check_target_lower)
+        ):
+            continue
+        stems = _GLOSSARY_VALIDATION_STEMS.get(key) or (entry.preferred_te,)
+        if not any(stem in te for stem in stems):
+            return False, f"missing_glossary_term:{entry.term_en}"
+
+    return True, "ok"

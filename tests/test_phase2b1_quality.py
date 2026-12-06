@@ -68,23 +68,31 @@ def test_glossary_contains_all_required_financial_terms_and_normalizes_safely():
     assert "MCLR -> ఎంసీఎల్ఆర్" in prompt_block
 
     raw_te = (
-        "ఆర్‌బిఐ రిపో రేటు పెంచడంతో అతని ఇంటి లోను ఎమ్ఐ మరియు చొరబాటు కాలాన్ని పెంచవచ్చు. "
+        "ఆర్‌బిఐ రిపో రేటు పెంచడంతో అతని ఇంటి లోను ఎమ్ఐ మరియు రుణగ్రహీత వడ్డీ ఖర్చులు పెరగవచ్చు. "
         "ఎంఎల్ఆర్‌తో ఉన్న రుణాలు బెంచ్మార్కెట్ ఆధారంగా మారతాయి; మీరు ప్రేమతో సహాయం చేయండి."
     )
     src_en = (
-        "RBI raised the repo rate, raising his home loan EMI and repayment period. "
+        "RBI raised the repo rate, raising his home loan EMI and borrower interest cost. "
         "MCLR loans depend on benchmark; help with kindness."
     )
-    norm = glossary.normalize_telugu_terminology(raw_te, src_en)
+    ops: list[dict[str, str]] = []
+    norm = glossary.normalize_telugu_terminology(raw_te, src_en, operations=ops)
     assert "ఆర్‌బీఐ" in norm
     assert "రెపో రేటు" in norm
     assert "ఈఎంఐ" in norm and "ఎమ్ఐ" not in norm
     assert "ఎంసీఎల్ఆర్‌తో" in norm and "ఎంఎల్ఆర్" not in norm
     assert "బెంచ్‌మార్క్" in norm
     assert "గృహ రుణం" in norm
-    assert "రుణ చెల్లింపు కాలవ్యవధి" in norm and "చొరబాటు" not in norm
+    assert "వడ్డీ ఖర్చు" in norm
+    assert ops
     # Unrelated Telugu words must remain completely uncorrupted.
     assert "మీరు ప్రేమతో సహాయం చేయండి." in norm
+    # Semantic lender terms must never be reversed into borrower.
+    lender_te = glossary.normalize_telugu_terminology(
+        "రుణదాత తన రుణగ్రహీతకు నిబంధనలు చెప్పాడు.",
+        "The lender explained terms to the borrower.",
+    )
+    assert "రుణదాత" in lender_te and "రుణగ్రహీతకు" in lender_te
 
 
 def test_approved_telugu_survives_translation_expansion_and_repair(monkeypatch, tmp_path):

@@ -27,6 +27,10 @@ class GenerateRequest(BaseModel):
         default=None,
         description="Optional manually approved Telugu scene headlines keyed by 1-based scene number or ordered list.",
     )
+    approved_source_hashes: Optional[dict[int, str] | list[str]] = Field(
+        default=None,
+        description="Optional English source-text hashes binding approved Telugu narration/headlines to exact source text.",
+    )
 
 class JobStatus(BaseModel):
     job_id: str

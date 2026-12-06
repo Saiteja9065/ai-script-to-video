@@ -91,7 +91,10 @@ def test_more_sentences_than_max_scenes_are_grouped_without_content_loss(monkeyp
         "scenes": [
             {
                 "scene_number": idx,
-                "narration_te": f"వాక్యం {idx} తెలుగులో అనువదించబడింది.",
+                "narration_te": (
+                    f"భాగం {idx} లోని వాక్యాలు స్పష్టంగా చెక్కుచెదరకుండా ఉంటాయి. "
+                    f"ఇక్కడ ప్రతి ఆలోచన క్రమంగా పూర్తి వివరణతో తెలుగులో అనువదించబడింది."
+                ),
                 "visual_prompt": f"Scene {idx}",
                 "headline": f"Part {idx}",
                 "headline_te": f"భాగం {idx}",

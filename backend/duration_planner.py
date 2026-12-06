@@ -3,6 +3,8 @@ import re
 import time
 
 from backend.config import DURATION_TOLERANCE_RATIO, ENGLISH_VOICE, TELUGU_VOICE
+from backend.glossary import validate_telugu_glossary_compliance
+from backend.text_segmentation import split_sentences
 
 
 @dataclass(frozen=True)
@@ -31,7 +33,6 @@ DEFAULT_PROFILES: dict[str, VoiceRateProfile] = {
     "te": VoiceRateProfile("default-te", "te", 1.65, 12.5, 0.15),
 }
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
 _UNSUPPORTED_STAT_RE = re.compile(
     r"(?:\b\d+(?:\.\d+)?%|\$\s*\d+|\b(?:19|20)\d{2}\b|\b\d+\s+(?:percent|million|billion|thousand|years?|months?|days?|people|percent)\b)",
     re.IGNORECASE,
@@ -111,7 +112,7 @@ def sanitize_expansion(source_text_en: str, expansion_en: str, existing_expansio
     existing_text = f"{source_text_en} {existing_expansion_en}".strip()
     existing_sentences = {
         re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
-        for s in _SENTENCE_SPLIT_RE.split(existing_text)
+        for s in split_sentences(existing_text)
         if s.strip()
     }
     source_stems = [s for s in existing_sentences if len(s.split()) >= 4]
@@ -120,7 +121,7 @@ def sanitize_expansion(source_text_en: str, expansion_en: str, existing_expansio
 
     kept: list[str] = []
     seen_local: set[str] = set()
-    for sentence in _SENTENCE_SPLIT_RE.split(raw):
+    for sentence in split_sentences(raw):
         clean = sentence.strip()
         if not clean:
             continue
@@ -222,11 +223,54 @@ def compute_condense_word_budgets(
     return budgets
 
 
-def validate_telugu_scene_alignment(narration_en: str, narration_te: str) -> tuple[bool, str]:
-    """Structural check for Telugu script presence and sentence/length alignment.
+_ORDINAL_LABEL_RE = re.compile(
+    r"\b(?:scene|sentence(?:\s+number)?|part|step|item|chapter)\s+\d+\b",
+    re.IGNORECASE,
+)
+_TELUGU_DIGITS_MAP = str.maketrans("౦౧౨౩౪౫౬౭౮౯", "0123456789")
+_NUMBER_OR_PCT_RE = re.compile(r"\d+(?:,\d+)*(?:\.\d+)?%?")
+_NAMED_CHARACTER_MAP: dict[str, tuple[str, ...]] = {
+    "ravi": ("రవి",),
+    "meena": ("మీనా",),
+    "rao": ("రావు",),
+    "sharma": ("శర్మ",),
+    "priya": ("ప్రియా", "ప్రియ"),
+    "anil": ("అనిల్",),
+    "sita": ("సీత",),
+    "raju": ("రాజు",),
+}
 
-    Note: Structural checks (script range, sentence/word/char ratios) detect missing
-    or truncated translations, but do not guarantee semantic translation accuracy.
+
+def _extract_numeric_tokens(text: str) -> tuple[set[str], set[str]]:
+    """Return (percentages, plain_numbers) normalized cleanly across commas/Telugu digits."""
+    normalized = str(text or "").translate(_TELUGU_DIGITS_MAP)
+    percentages: set[str] = set()
+    numbers: set[str] = set()
+    for match in _NUMBER_OR_PCT_RE.findall(normalized):
+        clean = match.replace(",", "")
+        if clean.endswith("%"):
+            raw_num = clean[:-1]
+            try:
+                percentages.add(f"{float(raw_num):g}")
+            except ValueError:
+                percentages.add(raw_num)
+        else:
+            try:
+                numbers.add(f"{float(clean):g}")
+            except ValueError:
+                numbers.add(clean)
+    return percentages, numbers
+
+
+def validate_telugu_scene_alignment(
+    narration_en: str,
+    narration_te: str,
+    source_text_en: str = "",
+) -> tuple[bool, str]:
+    """Validate Telugu script, sentence coverage, numbers, percentages, character names, and glossary.
+
+    Designed to gate machine-generated translations before TTS without conflating quality with
+    exact English-to-Telugu word-count equality.
     """
     te = str(narration_te or "").strip()
     en = str(narration_en or "").strip()
@@ -240,17 +284,77 @@ def validate_telugu_scene_alignment(narration_en: str, narration_te: str) -> tup
 
     en_words = count_words(en)
     te_words = count_words(te)
-    en_sentences = [s for s in _SENTENCE_SPLIT_RE.split(en) if s.strip()]
-    te_sentences = [s for s in _SENTENCE_SPLIT_RE.split(te) if s.strip()]
+    en_sentences = split_sentences(en)
+    te_sentences = split_sentences(te)
+    en_non_ws = len(re.sub(r"\s+", "", en))
 
+    # Minimum completeness checks across ALL scene lengths without enforcing word-count equality.
+    if en_words >= 4 and te_words < 2:
+        return False, f"word_count_short ({te_words} vs {en_words} en words)"
+    if en_words == 3 and te_words == 1 and len(te_chars) < 8:
+        return False, f"word_count_short ({te_words} vs {en_words} en words)"
+    if 5 <= en_words <= 9 and (te_words < 2 or len(te_chars) < max(10, int(en_non_ws * 0.30))):
+        return False, f"char_count_short ({len(te_chars)} te chars vs {en_non_ws} en chars)"
+    if 10 <= en_words <= 11 and te_words < max(4, int(en_words * 0.38)):
+        return False, f"word_count_short ({te_words} vs {en_words} en words)"
     if en_words >= 12:
-        if te_words < max(4, int(en_words * 0.45)):
+        if te_words < max(5, int(en_words * 0.38)):
             return False, f"word_count_short ({te_words} vs {en_words} en words)"
-        if len(en_sentences) >= 2 and len(te_sentences) < max(2, len(en_sentences) - 1):
-            return False, f"missing_sentences ({len(te_sentences)} vs {len(en_sentences)} en sentences)"
-        en_non_ws = len(re.sub(r"\s+", "", en))
         if en_non_ws >= 40 and len(te_chars) < int(en_non_ws * 0.35):
             return False, f"char_count_short ({len(te_chars)} te chars vs {en_non_ws} en chars)"
+
+    # Sentence coverage validation applied across ALL multi-sentence scenes regardless of word count.
+    if len(en_sentences) >= 2:
+        has_compound_join = (
+            len(en_sentences) == 2
+            and len(te_sentences) == 1
+            and any(conj in te for conj in ("మరియు", "కానీ", "అయితే", "అందువల్ల", ",", ";"))
+            and te_words >= max(4, int(en_words * 0.40))
+            and len(te_chars) >= int(en_non_ws * 0.50)
+        )
+        if len(te_sentences) < max(2, len(en_sentences) - 1) and not has_compound_join:
+            return False, f"missing_sentences ({len(te_sentences)} vs {len(en_sentences)} en sentences)"
+        if len(en_sentences) >= 2 and len(te_sentences) < len(en_sentences) and not has_compound_join:
+            # Verify the trailing sentence did not lose characters, quantities, or glossary concepts.
+            last_en = en_sentences[-1]
+            last_pcts, last_nums = _extract_numeric_tokens(_ORDINAL_LABEL_RE.sub("", last_en))
+            te_norm_last = te.translate(_TELUGU_DIGITS_MAP)
+            te_pcts_last, te_nums_last = _extract_numeric_tokens(te_norm_last)
+            for num in last_nums | last_pcts:
+                if num not in te_nums_last and num not in te_pcts_last:
+                    return False, f"missing_trailing_sentence_number:{num}"
+            last_ok, last_reason = validate_telugu_glossary_compliance(
+                last_en, te, source_en=last_en
+            )
+            if not last_ok:
+                return False, f"missing_trailing_sentence_{last_reason}"
+
+    # Verify important quantitative numbers and percentages from English are preserved in Telugu.
+    en_quant_source = _ORDINAL_LABEL_RE.sub("", en)
+    en_pcts, en_nums = _extract_numeric_tokens(en_quant_source)
+    if en_pcts or en_nums:
+        te_norm = te.translate(_TELUGU_DIGITS_MAP)
+        te_pcts, te_nums = _extract_numeric_tokens(te_norm)
+        for pct in sorted(en_pcts):
+            if pct not in te_pcts and not (pct in te_nums and ("%" in te_norm or "శాతం" in te_norm)):
+                return False, f"missing_percentage:{pct}%"
+        for num in sorted(en_nums):
+            if num not in te_nums and num not in te_pcts:
+                return False, f"missing_number:{num}"
+
+    # Verify named story characters present in English remain accurately named in Telugu.
+    for en_name, te_forms in _NAMED_CHARACTER_MAP.items():
+        if re.search(rf"\b{re.escape(en_name)}\b", en, flags=re.IGNORECASE):
+            if not any(form in te for form in te_forms):
+                return False, f"missing_character_name:{en_name}"
+
+    glossary_ok, glossary_reason = validate_telugu_glossary_compliance(
+        en,
+        te,
+        source_en=source_text_en,
+    )
+    if not glossary_ok:
+        return False, glossary_reason
 
     return True, "ok"
 

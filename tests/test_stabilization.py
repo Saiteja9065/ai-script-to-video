@@ -5,13 +5,26 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend import main, renderer, script_analyzer
+from backend import config, main, renderer, script_analyzer
 from backend.models import GenerateRequest
 
 
 @pytest.fixture
-def client():
-    return TestClient(main.app)
+def client(monkeypatch, tmp_path):
+    storage_dir = tmp_path / "storage"
+    jobs_dir = storage_dir / "jobs"
+    assets_dir = storage_dir / "assets"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "STORAGE_DIR", storage_dir)
+    monkeypatch.setattr(main, "JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(main, "ASSETS_DIR", assets_dir)
+    main.reset_job_queue()
+    try:
+        yield TestClient(main.app)
+    finally:
+        main.shutdown_worker(wait=True, timeout=5.0, cancel_queued=True)
+        main.reset_job_queue()
 
 
 def test_legacy_request_defaults_are_preserved():
@@ -24,7 +37,16 @@ def test_legacy_request_defaults_are_preserved():
     assert request.aspect_ratio == "9:16"
 
 
-def test_api_contract_and_job_not_found(client):
+def test_api_contract_and_job_not_found(client, monkeypatch):
+    enqueued_calls: list[tuple[str, str]] = []
+
+    def fake_executor(job_id: str, request: GenerateRequest):
+        enqueued_calls.append((job_id, request.script))
+        with main._jobs_lock:
+            if job_id in main._jobs:
+                main._jobs[job_id].update(status="completed", message="Mock completed")
+
+    monkeypatch.setattr(main, "_process_job", fake_executor)
     response = client.post("/generate", json={"script": "A sufficiently long script."})
     assert response.status_code == 200
     body = response.json()
@@ -32,6 +54,9 @@ def test_api_contract_and_job_not_found(client):
     assert body["status"] == "queued"
     assert client.get(f"/jobs/{body['job_id']}").status_code == 200
     assert client.get("/jobs/not-a-job").status_code == 404
+    main._job_queue.join()
+    assert len(enqueued_calls) == 1
+    assert client.get(f"/jobs/{body['job_id']}").json()["status"] == "completed"
 
 
 def test_api_rejects_short_script(client):

@@ -1,5 +1,7 @@
+import hashlib
 import json
 import re
+from threading import BoundedSemaphore
 import time
 import requests
 from backend.captions import fit_headline_layout
@@ -8,6 +10,7 @@ from backend.config import (
     DEFAULT_TRANSITION,
     ENGLISH_VOICE,
     OLLAMA_BASE_URL,
+    OLLAMA_CONCURRENCY,
     OLLAMA_KEEP_ALIVE,
     OLLAMA_MODEL,
     OLLAMA_TIMEOUT_SECONDS,
@@ -24,6 +27,7 @@ from backend.duration_planner import (
     validate_telugu_scene_alignment,
 )
 from backend.glossary import format_glossary_prompt_block, normalize_telugu_terminology
+from backend.text_segmentation import split_sentences
 
 MOTION_CYCLE = (
     "ken_burns",
@@ -109,10 +113,46 @@ def is_valid_telugu_translation(text: str | None, source_en: str = "") -> bool:
     return True
 
 
+def compute_source_text_hash(text_en: str | None) -> str:
+    """Return a stable SHA-256 hex digest for normalized English scene source text."""
+    normalized = " ".join(str(text_en or "").split()).strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _approval_hash_matches(scene: dict) -> bool:
+    bound_hash = str(scene.get("approved_source_hash") or "").strip()
+    if not bound_hash:
+        return True
+    current_src = str(scene.get("source_text_en") or scene.get("narration_en") or "").strip()
+    return bound_hash == compute_source_text_hash(current_src)
+
+
 def is_scene_telugu_approved(scene: dict) -> bool:
-    """Return True only when scene holds a manually approved non-empty Telugu translation."""
+    """Return True only when scene holds a valid, source-matched manually approved Telugu translation."""
     approved_text = str(scene.get("approved_narration_te") or "").strip()
-    return bool(scene.get("telugu_approved")) and bool(approved_text) and contains_telugu(approved_text)
+    if not (bool(scene.get("telugu_approved")) and bool(approved_text) and contains_telugu(approved_text)):
+        return False
+    return _approval_hash_matches(scene)
+
+
+def is_headline_te_approved(scene: dict) -> bool:
+    """Return True only when scene holds a source-matched manually approved Telugu headline."""
+    approved_hl = str(scene.get("approved_headline_te") or scene.get("headline_te") or "").strip()
+    if not (bool(scene.get("headline_te_approved")) and bool(approved_hl) and contains_telugu(approved_hl)):
+        return False
+    return _approval_hash_matches(scene)
+
+
+def validate_final_telugu_scene(scene: dict) -> tuple[bool, str]:
+    """Final post-translation/repair/normalization validation gate for one scene."""
+    if is_scene_telugu_approved(scene):
+        return True, "approved"
+    en = str(scene.get("narration_en") or "").strip()
+    te = str(scene.get("narration_te") or "").strip()
+    src = str(scene.get("source_text_en") or "").strip()
+    if not is_valid_telugu_translation(te, en):
+        return False, "invalid_or_empty_telugu"
+    return validate_telugu_scene_alignment(en, te, source_text_en=src)
 
 
 def _normalize_approval_lookup(values: dict[int | str, str] | list[str] | None) -> dict[int, str]:
@@ -139,35 +179,102 @@ def _normalize_approval_lookup(values: dict[int | str, str] | list[str] | None) 
 
 def apply_approved_telugu(
     scenes: list[dict],
-    approved_telugu: dict[int | str, str] | list[str] | None = None,
-    approved_headlines_te: dict[int | str, str] | list[str] | None = None,
+    approved_telugu: dict[int | str, str | dict] | list[str] | None = None,
+    approved_headlines_te: dict[int | str, str | dict] | list[str] | None = None,
+    approved_source_hashes: dict[int | str, str] | list[str] | None = None,
 ) -> list[dict]:
-    """Attach authoritative manually approved Telugu narration/headlines to deterministic scenes."""
-    te_map = _normalize_approval_lookup(approved_telugu)
+    """Attach authoritative manually approved Telugu narration/headlines bound to English source hash."""
+    te_raw = approved_telugu
+    inline_hashes: dict[int, str] = {}
+    te_clean_input: dict[int, str] = {}
+    if isinstance(te_raw, dict):
+        for k, v in te_raw.items():
+            try:
+                num_k = int(k)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(v, dict):
+                txt = str(v.get("text") or v.get("narration_te") or v.get("approved_narration_te") or "").strip()
+                sh = str(v.get("source_hash") or v.get("approved_source_hash") or "").strip()
+                if txt:
+                    te_clean_input[num_k] = txt
+                if sh:
+                    inline_hashes[num_k] = sh
+            else:
+                txt = str(v or "").strip()
+                if txt:
+                    te_clean_input[num_k] = txt
+    else:
+        te_clean_input = _normalize_approval_lookup(te_raw)
+
     hl_map = _normalize_approval_lookup(approved_headlines_te)
+    ext_hash_map = _normalize_approval_lookup(approved_source_hashes)
     updated: list[dict] = []
     for idx, scene in enumerate(scenes, start=1):
         copy = dict(scene)
+        if copy.get("approval_stale"):
+            updated.append(copy)
+            continue
         num = int(copy.get("scene_number") or idx)
-        approved_text = te_map.get(num) or str(copy.get("approved_narration_te") or "").strip()
+        source_en = str(copy.get("source_text_en") or copy.get("narration_en") or "").strip()
+        current_hash = compute_source_text_hash(source_en)
+        bound_hash = (
+            ext_hash_map.get(num)
+            or inline_hashes.get(num)
+            or str(copy.get("approved_source_hash") or "").strip()
+        )
+        hash_stale = bool(bound_hash and bound_hash != current_hash)
+
+        approved_text = te_clean_input.get(num) or str(copy.get("approved_narration_te") or "").strip()
+        approved_hl = hl_map.get(num) or str(copy.get("approved_headline_te") or "").strip()
+
+        if hash_stale and (approved_text or approved_hl or copy.get("telugu_approved") or copy.get("headline_te_approved")):
+            copy["approved_narration_te"] = ""
+            copy["narration_te"] = ""
+            copy["telugu_approved"] = False
+            copy["telugu_status"] = "approval_stale"
+            copy["approved_headline_te"] = ""
+            copy["headline_te_approved"] = False
+            copy["headline_te_status"] = "approval_stale"
+            copy["approved_source_hash"] = bound_hash
+            copy["approval_stale"] = True
+            updated.append(copy)
+            continue
+
+        copy["approval_stale"] = False
         if approved_text and is_valid_telugu_translation(approved_text, copy.get("narration_en", "")):
             copy["approved_narration_te"] = approved_text
             copy["narration_te"] = approved_text
             copy["telugu_approved"] = True
             copy["telugu_status"] = "approved"
+            copy["approved_source_hash"] = bound_hash or current_hash
             copy["estimated_duration_te"] = estimate_text_duration(approved_text, "te", TELUGU_VOICE)
         else:
             copy["approved_narration_te"] = ""
             copy["telugu_approved"] = False
-            if copy.get("telugu_status") not in ("machine_draft", "repaired", "missing"):
+            if copy.get("telugu_status") not in ("machine_draft", "repaired", "missing", "unresolved"):
                 copy["telugu_status"] = (
                     "machine_draft"
                     if is_valid_telugu_translation(copy.get("narration_te"), copy.get("narration_en", ""))
                     else "missing"
                 )
 
-        if num in hl_map and is_valid_telugu_headline(hl_map[num]):
-            copy["headline_te"] = hl_map[num]
+        if approved_hl and contains_telugu(approved_hl):
+            copy["approved_headline_te"] = approved_hl
+            copy["headline_te"] = approved_hl
+            copy["headline_te_approved"] = True
+            copy["headline_te_status"] = "approved"
+            copy["approved_source_hash"] = bound_hash or current_hash
+        else:
+            copy["approved_headline_te"] = ""
+            copy["headline_te_approved"] = False
+            copy["headline_te_status"] = (
+                "machine_draft"
+                if is_valid_telugu_headline(copy.get("headline_te"))
+                else "missing"
+            )
+            if not copy.get("telugu_approved"):
+                copy.pop("approved_source_hash", None)
         updated.append(copy)
     return updated
 
@@ -297,16 +404,7 @@ def normalize_transition(value: str | None) -> str:
     return TRANSITION_ALIASES.get(key, TRANSITION_ALIASES.get(DEFAULT_TRANSITION, "fade"))
 
 
-def split_sentences(script: str) -> list[str]:
-    """Deterministically split a script into ordered non-empty sentences."""
-    lines = [ln.strip() for ln in script.strip().splitlines() if ln.strip()]
-    sentences: list[str] = []
-    for line in lines:
-        parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", line) if p.strip()]
-        sentences.extend(parts)
-    if not sentences and script.strip():
-        sentences = [script.strip()]
-    return sentences
+# Sentence splitting uses backend.text_segmentation.split_sentences directly.
 
 
 def _fallback_plan(script: str, max_scenes: int) -> list[dict]:
@@ -340,17 +438,49 @@ def _fallback_plan(script: str, max_scenes: int) -> list[dict]:
     } for i, chunk in enumerate(chunks)]
 
 
-def deduplicate_telugu_headlines(scenes: list[dict]) -> list[dict]:
-    """Replace repeated Telugu headlines across scenes that have distinct narrations."""
+def deduplicate_telugu_headlines(
+    scenes: list[dict],
+    normalization_ops: list[dict] | None = None,
+    stage: str = "headline_deduplication",
+) -> list[dict]:
+    """Replace repeated Telugu headlines across scenes while never mutating approved headlines."""
     seen: dict[str, tuple[str, str]] = {}
     result: list[dict] = []
+    # First register approved headlines so unapproved scenes never collide with them.
+    for scene in scenes:
+        if is_headline_te_approved(scene):
+            hl = str(scene.get("approved_headline_te") or scene.get("headline_te") or "").strip()
+            narration_sig = (
+                str(scene.get("narration_en") or "").strip().casefold(),
+                str(scene.get("narration_te") or "").strip().casefold(),
+            )
+            if hl:
+                seen[hl.casefold()] = narration_sig
+
     for index, scene in enumerate(scenes, start=1):
         copy = dict(scene)
+        if is_headline_te_approved(copy):
+            approved_hl = str(copy.get("approved_headline_te") or copy.get("headline_te") or "").strip()
+            copy["approved_headline_te"] = approved_hl
+            copy["headline_te"] = approved_hl
+            copy["headline_te_approved"] = True
+            copy["headline_te_status"] = "approved"
+            result.append(copy)
+            continue
+
         te_narration = str(copy.get("narration_te") or "").strip()
         en_narration = str(copy.get("narration_en") or "").strip()
+        scene_num = int(copy.get("scene_number") or index)
         headline_te = str(copy.get("headline_te") or "").strip()
         if headline_te and not is_scene_telugu_approved(copy):
-            headline_te = normalize_telugu_terminology(headline_te, en_narration)
+            headline_te = normalize_telugu_terminology(
+                headline_te,
+                en_narration,
+                scene_number=scene_num,
+                field="headline_te",
+                stage=stage,
+                operations=normalization_ops,
+            )
 
         if not is_valid_telugu_headline(headline_te):
             headline_te = derive_telugu_headline(te_narration, index) if te_narration else ""
@@ -369,6 +499,9 @@ def deduplicate_telugu_headlines(scenes: list[dict]) -> list[dict]:
             seen[headline_te.casefold()] = narration_sig
 
         copy["headline_te"] = headline_te
+        copy["approved_headline_te"] = ""
+        copy["headline_te_approved"] = False
+        copy["headline_te_status"] = "machine_draft" if is_valid_telugu_headline(headline_te) else "missing"
         result.append(copy)
     return result
 
@@ -412,6 +545,9 @@ def _parse_ollama_json(raw: str):
         raise
 
 
+_ollama_semaphore = BoundedSemaphore(OLLAMA_CONCURRENCY)
+
+
 def _post_ollama(
     prompt: str,
     temperature: float,
@@ -419,23 +555,24 @@ def _post_ollama(
     profiler: StageProfiler | None = None,
     stage: str = "ollama_call",
 ) -> dict:
-    """Execute one Ollama JSON generation request with keep_alive and stage timing."""
+    """Execute one Ollama JSON generation request with bounded concurrency and stage timing."""
     t0 = time.perf_counter()
     try:
-        response = requests.post(
-            f"{OLLAMA_BASE_URL}/api/generate",
-            json={
-                "model": OLLAMA_MODEL,
-                "prompt": prompt,
-                "stream": False,
-                "format": "json",
-                "keep_alive": OLLAMA_KEEP_ALIVE,
-                "options": {"temperature": temperature, "num_predict": num_predict},
-            },
-            timeout=OLLAMA_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        raw = response.json().get("response", "")
+        with _ollama_semaphore:
+            response = requests.post(
+                f"{OLLAMA_BASE_URL}/api/generate",
+                json={
+                    "model": OLLAMA_MODEL,
+                    "prompt": prompt,
+                    "stream": False,
+                    "format": "json",
+                    "keep_alive": OLLAMA_KEEP_ALIVE,
+                    "options": {"temperature": temperature, "num_predict": num_predict},
+                },
+                timeout=OLLAMA_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            raw = response.json().get("response", "")
         return _parse_ollama_json(raw)
     finally:
         if profiler is not None:
@@ -573,6 +710,7 @@ def _translate_scenes_batch(
     profiler: StageProfiler | None = None,
     concise_mode: bool = False,
     batch_size: int | None = None,
+    normalization_ops: list[dict] | None = None,
 ) -> list[dict]:
     """Dedicated sequential Telugu translation stage using bounded chunks for CPU reliability."""
     if not scenes:
@@ -621,9 +759,16 @@ def _translate_scenes_batch(
             returned = _extract_scene_items(data)
             if not returned:
                 continue
-            merged_chunk = _merge_ollama_enrichment(chunk, returned, allow_expansion=False)
+            merged_chunk = _merge_ollama_enrichment(
+                chunk,
+                returned,
+                allow_expansion=False,
+                normalization_ops=normalization_ops,
+                normalization_stage="concise_adjustment" if concise_mode else "telugu_translation",
+            )
             for pos, merged_scene in zip(chunk_positions, merged_chunk):
-                if is_valid_telugu_translation(merged_scene.get("narration_te"), merged_scene.get("narration_en", "")):
+                ok_scene, _ = validate_final_telugu_scene(merged_scene)
+                if ok_scene:
                     updated[pos] = merged_scene
         except Exception as exc:
             scene_nums = [s.get("scene_number") for s in chunk]
@@ -637,6 +782,7 @@ def _translate_single_scene(
     require_telugu: bool,
     profiler: StageProfiler | None = None,
     stage: str = "translation_repair",
+    normalization_ops: list[dict] | None = None,
 ) -> dict:
     """Focused minimal-key single-scene Ollama call used when a scene failed or misaligned."""
     if is_scene_telugu_approved(scene):
@@ -669,11 +815,17 @@ def _translate_single_scene(
                 raise ValueError(
                     f"Invalid Telugu translation for scene {scene['scene_number']} (empty_or_invalid): {raw_te!r}"
                 )
-            merged = _merge_ollama_enrichment([scene], items, allow_expansion=False)
+            merged = _merge_ollama_enrichment(
+                [scene],
+                items,
+                allow_expansion=False,
+                normalization_ops=normalization_ops,
+                normalization_stage=stage,
+            )
             result = merged[0]
             if require_telugu:
-                ok, reason = validate_telugu_scene_alignment(result["narration_en"], result["narration_te"])
-                if not is_valid_telugu_translation(result["narration_te"], result["narration_en"]):
+                ok, reason = validate_final_telugu_scene(result)
+                if not ok:
                     raise ValueError(
                         f"Invalid Telugu translation for scene {scene['scene_number']} ({reason}): {result['narration_te']!r}"
                     )
@@ -689,6 +841,8 @@ def _merge_ollama_enrichment(
     base_scenes: list[dict],
     returned: list[dict],
     allow_expansion: bool = False,
+    normalization_ops: list[dict] | None = None,
+    normalization_stage: str = "translation",
 ) -> list[dict]:
     """Merge Ollama enrichment onto deterministic base_scenes while keeping source_text_en verbatim."""
     by_num: dict[int, dict] = {}
@@ -738,37 +892,67 @@ def _merge_ollama_enrichment(
             if not te and (not allow_expansion or en == base.get("narration_en")):
                 te = str(base.get("narration_te") or "").strip()
             if te:
-                te = normalize_telugu_terminology(te, en)
+                te = normalize_telugu_terminology(
+                    te,
+                    en,
+                    scene_number=num,
+                    field="narration_te",
+                    stage=normalization_stage,
+                    operations=normalization_ops,
+                )
             approved_te_text = ""
-            telugu_status = "machine_draft" if is_valid_telugu_translation(te, en) else "missing"
+            telugu_status = (
+                "machine_draft"
+                if (
+                    is_valid_telugu_translation(te, en)
+                    and validate_telugu_scene_alignment(en, te, source_text_en=source_en)[0]
+                )
+                else ("unresolved" if te else "missing")
+            )
 
         raw_headline_en = str(raw.get("headline") or "").strip()
-        raw_headline_te = str(raw.get("headline_te") or "").strip()
         if not raw_headline_en and is_valid_english_headline(base.get("headline")):
             raw_headline_en = str(base.get("headline") or "").strip()
-        if not raw_headline_te and (approved or not allow_expansion or en == base.get("narration_en")):
-            raw_headline_te = str(base.get("headline_te") or "").strip()
 
-        # Rescue Telugu headline if Ollama accidentally wrote Telugu into the English headline slot.
-        if contains_telugu(raw_headline_en) and not is_valid_telugu_headline(raw_headline_te):
-            raw_headline_te = raw_headline_en
+        headline_approved = is_headline_te_approved(base)
+        if headline_approved:
+            headline_te = str(base.get("approved_headline_te") or base.get("headline_te") or "").strip()
+            approved_hl_text = headline_te
+            headline_te_status = "approved"
+        else:
+            raw_headline_te = str(raw.get("headline_te") or "").strip()
+            if not raw_headline_te and (approved or not allow_expansion or en == base.get("narration_en")):
+                raw_headline_te = str(base.get("headline_te") or "").strip()
 
-        if raw_headline_te and not approved:
-            raw_headline_te = normalize_telugu_terminology(raw_headline_te, en)
+            # Rescue Telugu headline if Ollama accidentally wrote Telugu into the English headline slot.
+            if contains_telugu(raw_headline_en) and not is_valid_telugu_headline(raw_headline_te):
+                raw_headline_te = raw_headline_en
+
+            if raw_headline_te and not approved:
+                raw_headline_te = normalize_telugu_terminology(
+                    raw_headline_te,
+                    en,
+                    scene_number=num,
+                    field="headline_te",
+                    stage=normalization_stage,
+                    operations=normalization_ops,
+                )
+
+            if is_editorial_telugu_headline(raw_headline_te, te):
+                headline_te = raw_headline_te
+            elif contains_telugu(te):
+                candidate_te = derive_telugu_headline(te, num)
+                headline_te = candidate_te if is_editorial_telugu_headline(candidate_te, te) else candidate_te
+            else:
+                headline_te = ""
+            approved_hl_text = ""
+            headline_te_status = "machine_draft" if is_valid_telugu_headline(headline_te) else "missing"
 
         if is_editorial_english_headline(raw_headline_en, en):
             headline_en = raw_headline_en
         else:
             candidate_en = derive_english_headline(en, num)
             headline_en = candidate_en if is_valid_english_headline(candidate_en) else ""
-
-        if is_editorial_telugu_headline(raw_headline_te, te):
-            headline_te = raw_headline_te
-        elif contains_telugu(te):
-            candidate_te = derive_telugu_headline(te, num)
-            headline_te = candidate_te if is_editorial_telugu_headline(candidate_te, te) else candidate_te
-        else:
-            headline_te = ""
 
         raw_vp = str(raw.get("visual_prompt") or "").strip()
         if not raw_vp or "detailed visual description" in raw_vp.lower() or raw_vp.startswith("<"):
@@ -786,6 +970,11 @@ def _merge_ollama_enrichment(
             "visual_prompt": raw_vp,
             "headline": headline_en,
             "headline_te": headline_te,
+            "approved_headline_te": approved_hl_text,
+            "headline_te_approved": headline_approved,
+            "headline_te_status": headline_te_status,
+            "approved_source_hash": str(base.get("approved_source_hash") or ""),
+            "approval_stale": bool(base.get("approval_stale")),
             "motion": normalize_motion(raw.get("motion") or base.get("motion"), num),
             "transition": normalize_transition(raw.get("transition") or base.get("transition")),
             "estimated_duration_en": estimate_text_duration(en, "en", ENGLISH_VOICE),
@@ -799,17 +988,23 @@ def _ensure_complete_telugu(
     require_telugu: bool,
     profiler: StageProfiler | None = None,
     translation_report: dict | None = None,
+    normalization_ops: list[dict] | None = None,
+    normalization_stage: str = "translation",
 ) -> list[dict]:
-    """Translate only pending unapproved scenes in sequential chunks and selectively repair failed scenes."""
-    out = list(merged)
+    """Translate pending unapproved scenes, run repair, and enforce the final validation gate."""
+    out = [dict(s) for s in merged]
+    norm_ops: list[dict] = normalization_ops if normalization_ops is not None else []
     approved_nums = [int(s.get("scene_number") or (i + 1)) for i, s in enumerate(out) if is_scene_telugu_approved(s)]
+    stale_nums = [int(s.get("scene_number") or (i + 1)) for i, s in enumerate(out) if s.get("approval_stale")]
     if not require_telugu:
         if translation_report is not None:
             translation_report.update({
                 "approved_scenes": approved_nums,
+                "stale_approvals": stale_nums,
                 "preserved_scenes": [],
                 "repaired_scenes": [],
                 "unresolved_scenes": [],
+                "normalizations": list(norm_ops),
             })
         return out
 
@@ -817,47 +1012,37 @@ def _ensure_complete_telugu(
         int(s.get("scene_number") or (i + 1))
         for i, s in enumerate(out)
         if not is_scene_telugu_approved(s)
-        and is_valid_telugu_translation(s.get("narration_te"), s.get("narration_en", ""))
-        and validate_telugu_scene_alignment(s.get("narration_en", ""), s.get("narration_te", ""))[0]
+        and validate_final_telugu_scene(s)[0]
     ]
     pending_indices = [
         i
         for i, scene in enumerate(out)
         if not is_scene_telugu_approved(scene)
-        and (
-            not is_valid_telugu_translation(scene.get("narration_te"), scene.get("narration_en", ""))
-            or not validate_telugu_scene_alignment(scene.get("narration_en", ""), scene.get("narration_te", ""))[0]
-        )
+        and not validate_final_telugu_scene(scene)[0]
     ]
     if pending_indices:
         try:
             batch_subset = [out[i] for i in pending_indices]
-            translated_subset = _translate_scenes_batch(batch_subset, profiler=profiler)
+            translated_subset = _translate_scenes_batch(
+                batch_subset,
+                profiler=profiler,
+                normalization_ops=norm_ops,
+            )
             for idx, translated_scene in zip(pending_indices, translated_subset):
                 if is_scene_telugu_approved(out[idx]):
                     continue
-                new_te = translated_scene.get("narration_te", "")
-                en_text = translated_scene.get("narration_en", "")
-                if not is_valid_telugu_translation(new_te, en_text):
-                    continue
-                was_valid = is_valid_telugu_translation(out[idx].get("narration_te"), en_text)
-                now_aligned = validate_telugu_scene_alignment(en_text, new_te)[0]
-                if not was_valid or now_aligned or count_words(new_te) >= count_words(out[idx].get("narration_te", "")):
+                if validate_final_telugu_scene(translated_scene)[0]:
                     out[idx] = translated_scene
         except Exception as exc:
             print(f"Batch Telugu translation fallback triggered: {exc}")
 
     repaired_nums: list[int] = []
-    unresolved_nums: list[int] = []
     for i, scene in enumerate(out):
         if is_scene_telugu_approved(scene):
             continue
-        if (
-            is_valid_telugu_translation(scene.get("narration_te"), scene.get("narration_en", ""))
-            and validate_telugu_scene_alignment(scene.get("narration_en", ""), scene.get("narration_te", ""))[0]
-        ):
+        ok, reason = validate_final_telugu_scene(scene)
+        if ok:
             continue
-        ok, reason = validate_telugu_scene_alignment(scene.get("narration_en", ""), scene.get("narration_te", ""))
         scene_num = int(scene.get("scene_number") or (i + 1))
         try:
             repaired = _translate_single_scene(
@@ -865,28 +1050,49 @@ def _ensure_complete_telugu(
                 require_telugu=True,
                 profiler=profiler,
                 stage="translation_repair",
+                normalization_ops=norm_ops,
             )
-            prev_words = count_words(scene.get("narration_te", ""))
-            if not is_valid_telugu_translation(scene["narration_te"], scene["narration_en"]) or count_words(repaired["narration_te"]) >= prev_words:
+            if validate_final_telugu_scene(repaired)[0]:
                 out[i] = repaired
                 repaired_nums.append(scene_num)
         except Exception as exc:
             print(f"Per-scene Telugu translation failed for scene {scene_num} ({reason}): {exc}")
-            if not is_valid_telugu_translation(scene["narration_te"], scene["narration_en"]):
-                unresolved_nums.append(scene_num)
-                for rem in out[i + 1:]:
-                    if not is_scene_telugu_approved(rem) and not is_valid_telugu_translation(
-                        rem.get("narration_te"), rem.get("narration_en", "")
-                    ):
-                        unresolved_nums.append(int(rem.get("scene_number") or 0))
+            if isinstance(exc, requests.RequestException):
                 break
+
+    # Final validation gate across all unapproved scenes after translation, repair, and normalization.
+    unresolved_nums: list[int] = []
+    for i, scene in enumerate(out):
+        if is_scene_telugu_approved(scene):
+            scene["telugu_status"] = "approved"
+            continue
+        scene_num = int(scene.get("scene_number") or (i + 1))
+        raw_te = str(scene.get("narration_te") or "").strip()
+        if raw_te:
+            scene["narration_te"] = normalize_telugu_terminology(
+                raw_te,
+                scene.get("narration_en", ""),
+                scene_number=scene_num,
+                field="narration_te",
+                stage=f"{normalization_stage}_final_gate",
+                operations=norm_ops,
+            )
+        ok, reason = validate_final_telugu_scene(scene)
+        if not ok:
+            scene["telugu_status"] = "unresolved"
+            scene["telugu_validation_error"] = reason
+            unresolved_nums.append(scene_num)
+        elif scene.get("telugu_status") not in ("machine_draft", "repaired"):
+            scene["telugu_status"] = "machine_draft"
 
     if translation_report is not None:
         translation_report.update({
             "approved_scenes": approved_nums,
+            "stale_approvals": stale_nums,
             "preserved_scenes": initially_valid_nums,
             "repaired_scenes": repaired_nums,
             "unresolved_scenes": unresolved_nums,
+            "normalizations": list(norm_ops),
         })
     return out
 
@@ -898,18 +1104,25 @@ def analyze_script(
     duration_mode: str = "preserve_script",
     target_duration_seconds: int | None = 60,
     profiler: StageProfiler | None = None,
-    approved_telugu: dict[int | str, str] | list[str] | None = None,
-    approved_headlines_te: dict[int | str, str] | list[str] | None = None,
+    approved_telugu: dict[int | str, str | dict] | list[str] | None = None,
+    approved_headlines_te: dict[int | str, str | dict] | list[str] | None = None,
+    approved_source_hashes: dict[int | str, str] | list[str] | None = None,
     translation_report: dict | None = None,
 ) -> list[dict]:
     t0_plan = time.perf_counter()
     base_scenes = _fallback_plan(script, max_scenes)
-    base_scenes = apply_approved_telugu(base_scenes, approved_telugu, approved_headlines_te)
+    base_scenes = apply_approved_telugu(
+        base_scenes,
+        approved_telugu,
+        approved_headlines_te,
+        approved_source_hashes=approved_source_hashes,
+    )
     if profiler is not None:
         profiler.record("ollama_scene_planning", time.perf_counter() - t0_plan, calls=0)
 
     merged: list[dict] = list(base_scenes)
     batch_error: Exception | None = None
+    norm_ops: list[dict] = []
 
     wants_expansion = duration_mode == "expand_to_target" and bool(target_duration_seconds)
     budgets = (
@@ -927,19 +1140,37 @@ def analyze_script(
                 require_telugu=require_telugu,
                 profiler=profiler,
             )
-            merged = _merge_ollama_enrichment(base_scenes, returned, allow_expansion=True)
+            merged = _merge_ollama_enrichment(
+                base_scenes,
+                returned,
+                allow_expansion=True,
+                normalization_ops=norm_ops,
+                normalization_stage="initial_expansion",
+            )
         elif len(base_scenes) <= 2 and not all(is_scene_telugu_approved(s) for s in base_scenes):
             returned = _call_ollama_for_scenes(
                 base_scenes,
                 require_telugu=require_telugu,
                 profiler=profiler,
             )
-            merged = _merge_ollama_enrichment(base_scenes, returned, allow_expansion=False)
+            merged = _merge_ollama_enrichment(
+                base_scenes,
+                returned,
+                allow_expansion=False,
+                normalization_ops=norm_ops,
+                normalization_stage="scene_planning",
+            )
         else:
             # For >=3 scenes (or pre-approved bilingual scripts), generate concise editorial English headlines first,
             # then translate only unapproved Telugu scenes sequentially to avoid monolithic CPU batch timeouts.
             returned = _call_ollama_for_english_headlines(base_scenes, profiler=profiler)
-            merged = _merge_ollama_enrichment(base_scenes, returned, allow_expansion=False)
+            merged = _merge_ollama_enrichment(
+                base_scenes,
+                returned,
+                allow_expansion=False,
+                normalization_ops=norm_ops,
+                normalization_stage="headline_planning",
+            )
     except Exception as exc:
         batch_error = exc
         print(f"Batch scene analysis incomplete; attempting per-scene fallback: {exc}")
@@ -949,18 +1180,30 @@ def analyze_script(
         require_telugu=require_telugu,
         profiler=profiler,
         translation_report=translation_report,
+        normalization_ops=norm_ops,
+        normalization_stage="translation",
     )
-    merged = deduplicate_telugu_headlines(merged)
-    if not require_telugu or all(
-        is_valid_telugu_translation(s["narration_te"], s["narration_en"]) for s in merged
-    ):
+    merged = deduplicate_telugu_headlines(
+        merged,
+        normalization_ops=norm_ops,
+        stage="headline_deduplication",
+    )
+    if translation_report is not None:
+        translation_report["normalizations"] = list(norm_ops)
+    if not require_telugu or all(validate_final_telugu_scene(s)[0] for s in merged):
         return merged
 
     if batch_error is not None:
         print(f"Scene analysis unavailable; using fallback plan: {batch_error}")
+    unresolved = [
+        f"scene {s.get('scene_number')}: {validate_final_telugu_scene(s)[1]}"
+        for s in merged
+        if not validate_final_telugu_scene(s)[0]
+    ]
     raise ScenePlanningWarning(
-        "Telugu translation is unavailable. Ollama must return a Telugu translation "
-        "for every scene; no Telugu audio was generated. "
+        "Telugu translation is unavailable or failed final validation ("
+        + "; ".join(unresolved)
+        + "); no Telugu audio was generated. "
         f"English fallback plan contains {len(base_scenes)} scene(s)."
     )
 
@@ -971,6 +1214,7 @@ def expand_scenes_further(
     actual_en_duration: float,
     require_telugu: bool = True,
     profiler: StageProfiler | None = None,
+    translation_report: dict | None = None,
 ) -> list[dict]:
     """Perform at most one closed-loop expansion pass calibrated from measured audio speed."""
     total_words = sum(count_words(s.get("narration_en", "")) for s in scenes)
@@ -984,6 +1228,7 @@ def expand_scenes_further(
     if sum(b["additional_words"] for b in budgets) <= 0:
         return scenes
 
+    norm_ops: list[dict] = []
     existing_expansions = [str(s.get("expansion_en") or "") for s in scenes]
     returned = _call_ollama_for_expansion(
         scenes,
@@ -992,7 +1237,13 @@ def expand_scenes_further(
         existing_expansions=existing_expansions,
         profiler=profiler,
     )
-    expanded = _merge_ollama_enrichment(scenes, returned, allow_expansion=True)
+    expanded = _merge_ollama_enrichment(
+        scenes,
+        returned,
+        allow_expansion=True,
+        normalization_ops=norm_ops,
+        normalization_stage="expansion_adjustment",
+    )
     # Force re-translation only for unapproved scenes whose English narration actually grew.
     for idx, (old_s, new_s) in enumerate(zip(scenes, expanded)):
         if is_scene_telugu_approved(new_s):
@@ -1000,13 +1251,24 @@ def expand_scenes_further(
         if new_s["narration_en"] != old_s.get("narration_en"):
             if new_s.get("narration_te") == old_s.get("narration_te"):
                 expanded[idx]["narration_te"] = ""
-    expanded = _ensure_complete_telugu(expanded, require_telugu=require_telugu, profiler=profiler)
-    expanded = deduplicate_telugu_headlines(expanded)
-    if require_telugu and any(
-        not is_valid_telugu_translation(s["narration_te"], s["narration_en"]) for s in expanded
-    ):
+    expanded = _ensure_complete_telugu(
+        expanded,
+        require_telugu=require_telugu,
+        profiler=profiler,
+        translation_report=translation_report,
+        normalization_ops=norm_ops,
+        normalization_stage="expansion_adjustment",
+    )
+    expanded = deduplicate_telugu_headlines(
+        expanded,
+        normalization_ops=norm_ops,
+        stage="expansion_headline_dedup",
+    )
+    if translation_report is not None:
+        translation_report["normalizations"] = list(norm_ops)
+    if require_telugu and any(not validate_final_telugu_scene(s)[0] for s in expanded):
         raise ScenePlanningWarning(
-            "Telugu translation is unavailable after expansion pass."
+            "Telugu translation is unavailable or failed final validation after expansion pass."
         )
     return expanded
 
@@ -1049,11 +1311,13 @@ def condense_expansion_scenes(
     actual_en_duration: float,
     require_telugu: bool = True,
     profiler: StageProfiler | None = None,
+    translation_report: dict | None = None,
 ) -> list[dict]:
     """Tighten generated expansion_en (never source_text_en) when English overshoots target."""
     if not any(str(s.get("expansion_en") or "").strip() for s in scenes):
         return scenes
 
+    norm_ops: list[dict] = []
     budgets = compute_condense_word_budgets(
         scenes,
         target_duration_seconds,
@@ -1124,19 +1388,52 @@ def condense_expansion_scenes(
             print(f"Expansion condense pass failed; keeping current expansion: {exc}")
 
     if require_telugu:
-        updated = _ensure_complete_telugu(updated, require_telugu=True, profiler=profiler)
-        updated = deduplicate_telugu_headlines(updated)
+        updated = _ensure_complete_telugu(
+            updated,
+            require_telugu=True,
+            profiler=profiler,
+            translation_report=translation_report,
+            normalization_ops=norm_ops,
+            normalization_stage="condense_adjustment",
+        )
+        updated = deduplicate_telugu_headlines(
+            updated,
+            normalization_ops=norm_ops,
+            stage="condense_headline_dedup",
+        )
+        if translation_report is not None:
+            translation_report["normalizations"] = list(norm_ops)
     return updated
 
 
 def adjust_telugu_concise(
     scenes: list[dict],
     profiler: StageProfiler | None = None,
+    translation_report: dict | None = None,
 ) -> list[dict]:
     """Tighten verbose machine Telugu phrasing while never overwriting approved Telugu."""
     if not scenes:
         return scenes
-    adjusted = _translate_scenes_batch(scenes, profiler=profiler, concise_mode=True)
-    adjusted = _ensure_complete_telugu(adjusted, require_telugu=True, profiler=profiler)
-    adjusted = deduplicate_telugu_headlines(adjusted)
+    norm_ops: list[dict] = []
+    adjusted = _translate_scenes_batch(
+        scenes,
+        profiler=profiler,
+        concise_mode=True,
+        normalization_ops=norm_ops,
+    )
+    adjusted = _ensure_complete_telugu(
+        adjusted,
+        require_telugu=True,
+        profiler=profiler,
+        translation_report=translation_report,
+        normalization_ops=norm_ops,
+        normalization_stage="concise_adjustment",
+    )
+    adjusted = deduplicate_telugu_headlines(
+        adjusted,
+        normalization_ops=norm_ops,
+        stage="concise_headline_dedup",
+    )
+    if translation_report is not None:
+        translation_report["normalizations"] = list(norm_ops)
     return adjusted

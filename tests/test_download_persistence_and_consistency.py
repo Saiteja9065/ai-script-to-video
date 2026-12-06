@@ -87,7 +87,7 @@ def test_download_buttons_persist_across_reruns_and_downloads_do_not_regenerate(
 
     # Submit a script once.
     at.text_area[0].set_value("A small spark of kindness can transform an entire village.")
-    at.form_submit_button[0].click().run()
+    at.button(key="FormSubmitter:generate_form-Generate videos").click().run()
     assert not at.exception
     assert len(calls["post"]) == 1
     assert at.session_state["active_job"]["job_id"] == "job-1111-aaaa"
@@ -143,7 +143,7 @@ def test_new_generation_replaces_previous_job_only_on_explicit_action(monkeypatc
 
     at = AppTest.from_file(APP_PATH, default_timeout=10).run()
     at.text_area[0].set_value("First script that is definitely long enough.")
-    at.form_submit_button[0].click().run()
+    at.button(key="FormSubmitter:generate_form-Generate videos").click().run()
     assert at.session_state["active_job"]["job_id"] == "job-first-0001"
 
     # Plain reruns or editing inputs without submitting must NOT replace the active job.
@@ -161,7 +161,7 @@ def test_new_generation_replaces_previous_job_only_on_explicit_action(monkeypatc
 
     # Explicit new submission creates and displays job 2.
     at.text_area[0].set_value("Second script explicitly submitted for generation.")
-    at.form_submit_button[0].click().run()
+    at.button(key="FormSubmitter:generate_form-Generate videos").click().run()
     assert len(calls["post"]) == 2
     assert at.session_state["active_job"]["job_id"] == "job-second-0002"
     with zipfile.ZipFile(io.BytesIO(at.session_state["active_job"]["zip_bytes"]), "r") as zf:
