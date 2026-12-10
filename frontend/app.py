@@ -117,7 +117,7 @@ if submitted:
                         "zip_bytes": zip_bytes,
                     }
                     break
-                if job["status"] == "failed":
+                if job["status"] in ("failed", "interrupted"):
                     st.session_state["active_job"] = {
                         "job_id": job_id,
                         "status": job["status"],
@@ -153,11 +153,11 @@ if active_job:
 
         error_msg = active_job.get("error") or "Generation failed"
         for warning in active_job.get("warnings", []):
-            if active_job.get("status") == "failed" and warning == error_msg:
+            if active_job.get("status") in ("failed", "interrupted") and warning == error_msg:
                 continue
             st.warning(warning)
 
-        if active_job.get("status") == "failed":
+        if active_job.get("status") in ("failed", "interrupted"):
             st.error(error_msg)
         elif active_job.get("status") == "completed":
             downloads = active_job.get("downloads", {})

@@ -123,6 +123,21 @@ def test_download_buttons_persist_across_reruns_and_downloads_do_not_regenerate(
     assert "Download both videos" in labels_after_te
 
 
+def test_interrupted_job_stops_polling_and_displays_reason(monkeypatch):
+    job = {**_sample_job("interrupted-job", b"", b""), "status": "interrupted",
+           "error": "The backend stopped during generation. Submit the script again to retry."}
+    calls, post, get = _make_mock_requests([job])
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("requests.get", get)
+    at = AppTest.from_file(APP_PATH, default_timeout=10).run()
+    at.text_area[0].set_value("A script whose render was interrupted.")
+    at.button(key="FormSubmitter:generate_form-Generate videos").click().run()
+    assert not at.exception
+    assert len(calls["get"]) == 1
+    assert at.session_state["active_job"]["status"] == "interrupted"
+    assert at.error[0].value == job["error"]
+
+
 def test_zip_contains_both_videos_from_same_job():
     zip_data = build_videos_zip({
         "english": {"filename": "english.mp4", "data": b"ENGLISH_VIDEO_DATA"},

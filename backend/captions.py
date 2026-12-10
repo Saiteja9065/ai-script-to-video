@@ -32,7 +32,7 @@ from backend.text_segmentation import split_sentences
 # Edge TTS WordBoundary offset/duration ticks are measured in 100-nanosecond units.
 TICKS_PER_SECOND = 10_000_000
 
-CueSource = Literal["word_boundary", "sentence_fallback", "proportional_fallback"]
+CueSource = Literal["word_boundary", "adjusted_word_boundary", "sentence_fallback", "proportional_fallback"]
 SceneTimingStrategy = Literal[
     "word_boundary",
     "partial_word_fallback",
@@ -53,7 +53,7 @@ class WordCue:
         text: Surface word token rendered cleanly without splitting Indic script clusters.
         start_sec: Start timestamp in seconds (>= 0.0).
         end_sec: End timestamp in seconds (>= start_sec).
-        source: Provenance of this cue's timing ("word_boundary", "sentence_fallback",
+        source: Provenance of this cue's timing ("word_boundary", "adjusted_word_boundary", "sentence_fallback",
             or "proportional_fallback").
         scene_number: 1-based scene index owning this cue.
     """
@@ -94,6 +94,7 @@ class SceneCaptionTiming:
     actual_cue_count: int = 0
     interpolated_cue_count: int = 0
     reconstructed: bool = False
+    adjusted_cue_count: int = 0
 
 
 @dataclass(slots=True)
@@ -108,6 +109,7 @@ class VideoCaptionPlan:
     actual_cue_count: int = 0
     interpolated_cue_count: int = 0
     reconstructed: bool = False
+    adjusted_cue_count: int = 0
 
 
 def format_ass_time(seconds: float) -> str:
@@ -396,11 +398,14 @@ def normalize_scene_word_boundaries(
             continue
         clamped_start = min(duration - 0.02, max(0.0, start_s))
         clamped_end = min(duration, max(clamped_start + 0.02, clamped_start + dur_s))
+        adjusted = (round(start_s, 4), round(start_s + dur_s, 4)) != (
+            round(clamped_start, 4), round(clamped_end, 4)
+        )
         accepted.append(WordCue(
             text=token,
             start_sec=round(clamped_start, 4),
             end_sec=round(clamped_end, 4),
-            source="word_boundary",
+            source="adjusted_word_boundary" if adjusted else "word_boundary",
             scene_number=scene_number,
         ))
 
@@ -485,7 +490,7 @@ def normalize_scene_word_boundaries(
                 text=source_words[idx],
                 start_sec=round(start_s, 4),
                 end_sec=round(end_s, 4),
-                source="word_boundary",
+                source=ev_cue.source,
                 scene_number=scene_number,
             ))
             idx += 1
@@ -522,20 +527,24 @@ def normalize_scene_word_boundaries(
         max_start = max(0.0, duration - 0.01 * (remaining + 1))
         cue.start_sec = round(min(max_start, max(prev_end, cue.start_sec)), 4)
         min_end = min(duration, cue.start_sec + 0.01)
-        if pos == total_cues - 1 and has_missing_words and cue.source != "word_boundary":
+        if pos == total_cues - 1 and has_missing_words and cue.is_interpolated:
             cue.end_sec = round(max(min_end, duration), 4)
         else:
             max_end = max(min_end, duration - 0.01 * remaining)
             cue.end_sec = round(min(max_end, max(min_end, cue.end_sec)), 4)
+        event = matched_events.get(pos)
+        if event is not None and (cue.start_sec, cue.end_sec) != (event.start_sec, event.end_sec):
+            cue.source = "adjusted_word_boundary"
         prev_end = cue.end_sec
 
     last_end = reconstructed[-1].end_sec if reconstructed else 0.0
     large_trailing_gap = (duration - last_end) > 1.5 and has_missing_words
-    reconstructed_flag = bool(has_missing_words or has_extra_or_duplicate_tokens or large_trailing_gap)
+    adjusted_count = sum(c.source == "adjusted_word_boundary" for c in reconstructed)
+    reconstructed_flag = bool(has_missing_words or has_extra_or_duplicate_tokens or large_trailing_gap or adjusted_count)
     strategy: SceneTimingStrategy = (
         "partial_word_fallback" if reconstructed_flag else "word_boundary"
     )
-    actual_count = sum(1 for c in reconstructed if not c.is_interpolated)
+    actual_count = sum(1 for c in reconstructed if c.source == "word_boundary")
     interpolated_count = sum(1 for c in reconstructed if c.is_interpolated)
     return SceneCaptionTiming(
         scene_number=scene_number,
@@ -545,6 +554,7 @@ def normalize_scene_word_boundaries(
         raw_event_count=len(word_events),
         valid_event_count=matched_count,
         actual_cue_count=actual_count,
+        adjusted_cue_count=adjusted_count,
         interpolated_cue_count=interpolated_count,
         reconstructed=reconstructed_flag,
     )
@@ -594,7 +604,7 @@ def group_cues_into_phrases(
 
         cue_sources = {c.source for c in bucket}
         p_strategy = "word_boundary" if cue_sources == {"word_boundary"} else (
-            "partial_word_fallback" if "word_boundary" in cue_sources else next(iter(cue_sources))
+            "partial_word_fallback" if cue_sources & {"word_boundary", "adjusted_word_boundary"} else next(iter(cue_sources))
         )
         phrases.append(CaptionPhrase(
             scene_number=bucket[0].scene_number,
@@ -680,6 +690,7 @@ def build_video_captions(
         cues=global_cues,
         phrases=phrases,
         scene_timings=scene_timings,
+        adjusted_cue_count=sum(st.adjusted_cue_count for st in scene_timings),
         actual_cue_count=sum(st.actual_cue_count for st in scene_timings),
         interpolated_cue_count=sum(st.interpolated_cue_count for st in scene_timings),
         reconstructed=any(st.reconstructed for st in scene_timings),

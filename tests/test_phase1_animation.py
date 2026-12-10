@@ -156,6 +156,9 @@ def test_renderer_mocked_command_preserves_sequential_audio_and_xfade(monkeypatc
 
     def fake_run(cmd):
         commands.append(cmd)
+        target = Path(cmd[-1])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"mp4")
         return ""
 
     monkeypatch.setattr(renderer, "_run", fake_run)
@@ -173,6 +176,12 @@ def test_renderer_mocked_command_preserves_sequential_audio_and_xfade(monkeypatc
     assert dur == 7.0
     assert len(commands) == 3  # 2 segment encodes + 1 final composite
     final_cmd = commands[-1]
+    final_target = Path(final_cmd[-1])
+    assert final_target.parent == out.parent
+    assert final_target.name.startswith(f"{out.stem}.")
+    assert final_target.name.endswith(".part.mp4")
+    assert out.is_file()
+    assert not list(out.parent.glob("*.part.mp4"))
     filter_complex = final_cmd[final_cmd.index("-filter_complex") + 1]
     assert "xfade=transition=slideleft" in filter_complex
     assert "concat=n=2:v=0:a=1[aout]" in filter_complex

@@ -177,11 +177,25 @@ def _normalize_approval_lookup(values: dict[int | str, str] | list[str] | None) 
     return {}
 
 
+def _warn_approval_hash(warnings: list[str] | None, scene_number: int, *, stale: bool) -> None:
+    if warnings is None:
+        return
+    detail = (
+        "source hash is stale; approval ignored. Review the current English text before approving again."
+        if stale else
+        "source hash is missing; approval was bound to the current English text."
+    )
+    message = f"Scene {scene_number} Telugu approval: {detail}"
+    if message not in warnings:
+        warnings.append(message)
+
+
 def apply_approved_telugu(
     scenes: list[dict],
     approved_telugu: dict[int | str, str | dict] | list[str] | None = None,
     approved_headlines_te: dict[int | str, str | dict] | list[str] | None = None,
     approved_source_hashes: dict[int | str, str] | list[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[dict]:
     """Attach authoritative manually approved Telugu narration/headlines bound to English source hash."""
     te_raw = approved_telugu
@@ -212,10 +226,11 @@ def apply_approved_telugu(
     updated: list[dict] = []
     for idx, scene in enumerate(scenes, start=1):
         copy = dict(scene)
+        num = int(copy.get("scene_number") or idx)
         if copy.get("approval_stale"):
+            _warn_approval_hash(warnings, num, stale=True)
             updated.append(copy)
             continue
-        num = int(copy.get("scene_number") or idx)
         source_en = str(copy.get("source_text_en") or copy.get("narration_en") or "").strip()
         current_hash = compute_source_text_hash(source_en)
         bound_hash = (
@@ -238,6 +253,7 @@ def apply_approved_telugu(
             copy["headline_te_status"] = "approval_stale"
             copy["approved_source_hash"] = bound_hash
             copy["approval_stale"] = True
+            _warn_approval_hash(warnings, num, stale=True)
             updated.append(copy)
             continue
 
@@ -275,6 +291,8 @@ def apply_approved_telugu(
             )
             if not copy.get("telugu_approved"):
                 copy.pop("approved_source_hash", None)
+        if not bound_hash and (copy["telugu_approved"] or copy["headline_te_approved"]):
+            _warn_approval_hash(warnings, num, stale=False)
         updated.append(copy)
     return updated
 
@@ -1108,6 +1126,7 @@ def analyze_script(
     approved_headlines_te: dict[int | str, str | dict] | list[str] | None = None,
     approved_source_hashes: dict[int | str, str] | list[str] | None = None,
     translation_report: dict | None = None,
+    warnings: list[str] | None = None,
 ) -> list[dict]:
     t0_plan = time.perf_counter()
     base_scenes = _fallback_plan(script, max_scenes)
@@ -1116,6 +1135,7 @@ def analyze_script(
         approved_telugu,
         approved_headlines_te,
         approved_source_hashes=approved_source_hashes,
+        warnings=warnings if require_telugu else None,
     )
     if profiler is not None:
         profiler.record("ollama_scene_planning", time.perf_counter() - t0_plan, calls=0)

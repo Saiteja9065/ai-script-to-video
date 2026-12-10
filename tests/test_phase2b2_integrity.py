@@ -245,6 +245,37 @@ def test_f02_unresolved_scene_blocked_before_tts(monkeypatch, tmp_path):
     assert tts_called == []
 
 
+@pytest.mark.parametrize(("english", "wrong", "right", "reason"), [
+    ("Borrowers asked.", "రుణదాతలు అడిగారు.", "రుణగ్రహీతలు అడిగారు.", "borrower_lender"),
+    ("Lenders asked.", "రుణగ్రహీతలు అడిగారు.", "రుణదాతలు అడిగారు.", "lender_borrower"),
+])
+def test_role_reversals_in_both_directions(english, wrong, right, reason):
+    assert glossary.validate_telugu_glossary_compliance(english, wrong) == (
+        False, "glossary_semantic_role_reversal_" + reason
+    )
+    assert glossary.validate_telugu_glossary_compliance(english, right) == (True, "ok")
+    assert glossary.validate_telugu_glossary_compliance(
+        "The borrower paid the lender.", "రుణగ్రహీత రుణదాతకు చెల్లించాడు."
+    ) == (True, "ok")
+
+
+def test_validation_uses_active_glossary_entry():
+    entries = glossary.get_active_glossary({"Repo rate": "విధాన రేటు"})
+    assert glossary.validate_telugu_glossary_compliance("Repo rate", "విధాన రేటు", glossary=entries) == (True, "ok")
+    assert glossary.validate_telugu_glossary_compliance("Repo rate", "రెపో", glossary=entries) == (
+        False, "missing_glossary_term:Repo rate"
+    )
+
+
+def test_home_and_generic_floating_loans_remain_distinct():
+    english = "Compare a floating-rate home loan and a floating-rate loan."
+    telugu = "ఫ్లాటింగ్ రేటు ఇంటి లోన్ మరియు ఫ్లాటింగ్ రేట్ లోన్."
+    result = glossary.normalize_telugu_terminology(telugu, english)
+    assert result == "ఫ్లోటింగ్ వడ్డీ రేటు గృహ రుణం మరియు ఫ్లోటింగ్ వడ్డీ రేటు రుణం."
+    assert glossary.normalize_telugu_terminology(result, english) == result
+    assert not glossary.validate_telugu_glossary_compliance(english, result.replace("గృహ ", ""))[0]
+
+
 def test_f03_lender_never_reversed_to_borrower_and_records_operations():
     src = "The lender explained the EMI and interest cost terms to the borrower."
     te = "రుణదాత తన రుణగ్రహీతకు ఎమ్ఐ మరియు వడ్డీ ఖర్చులు వివరాలను చెప్పాడు."
@@ -559,7 +590,8 @@ def test_d1_manifest_replace_failure_and_empty_candidate_preserve_v1(monkeypatch
         )
 
 
-def test_d1_successful_version_promotion_cleans_v1_after_render(monkeypatch, tmp_path):
+@pytest.mark.parametrize("failure", [None, "activation_return", "bookkeeping"])
+def test_version_promotion_preserves_committed_audio(monkeypatch, tmp_path, failure):
     monkeypatch.setattr(main, "JOBS_DIR", tmp_path / "jobs")
     monkeypatch.setattr(main, "ASSETS_DIR", tmp_path / "assets")
     initial_scenes = [
@@ -599,6 +631,34 @@ def test_d1_successful_version_promotion_cleans_v1_after_render(monkeypatch, tmp
         lambda sc, audio, img, out, **kw: (seen_render_audio.extend(audio), out.write_bytes(b"mp4"), 46.0)[2],
     )
 
+    original_activate = main._activate_audio_version
+
+    def observe_activation(job_dir, manifest, version, *args, **kwargs):
+        result = original_activate(job_dir, manifest, version, *args, **kwargs)
+        if version == 2:
+            published = json.loads((job_dir / "manifest.json").read_text(encoding="utf-8"))
+            assert published["versions"]["1"]["status"] == "inactive"
+            assert published["versions"]["2"]["status"] == "active"
+            if failure == "activation_return":
+                raise RuntimeError("injected after manifest replacement")
+        return result
+
+    monkeypatch.setattr(main, "_activate_audio_version", observe_activation)
+    if failure == "bookkeeping":
+        class BrokenMetadata(dict):
+            def __setitem__(self, key, value):
+                if key == "audio_version":
+                    raise RuntimeError("injected during bookkeeping")
+                super().__setitem__(key, value)
+
+        original_attempt = main._run_atomic_adjustment_attempt
+
+        def fail_bookkeeping(**kwargs):
+            kwargs["attempt_meta"] = BrokenMetadata(kwargs["attempt_meta"])
+            return original_attempt(**kwargs)
+
+        monkeypatch.setattr(main, "_run_atomic_adjustment_attempt", fail_bookkeeping)
+
     job_id = "d1-v2-clean"
     main._jobs[job_id] = {"job_id": job_id, "status": "queued", "message": "queued", "outputs": {}, "warnings": [], "error": None}
     main._process_job(
@@ -607,10 +667,60 @@ def test_d1_successful_version_promotion_cleans_v1_after_render(monkeypatch, tmp
     )
 
     job_dir = tmp_path / "jobs" / job_id
+    published = json.loads((job_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert published["active_version"] == 2
+    assert (job_dir / "audio_v2" / "english_01.mp3").read_bytes() == b"audio"
+    if failure:
+        assert main._jobs[job_id]["status"] == "failed"
+        assert "injected" in main._jobs[job_id]["error"]
+        assert published["versions"]["1"]["status"] == "inactive"
+        return
+    assert set(published["versions"]) == {"2"}
     assert not (job_dir / "audio_v1").exists()
     assert (job_dir / "audio_v2").is_dir()
     assert all(p.parent == (job_dir / "audio_v2") for p in seen_render_audio)
     assert main._jobs[job_id]["outputs"]["english"]["audio_version"] == 2
+
+
+def test_audio_cleanup_retains_locked_version_then_prunes_it_on_retry(tmp_path, monkeypatch):
+    manifest = {"active_version": 2, "versions": {}}
+    for key in ("1", "2", "3"):
+        directory = tmp_path / f"audio_v{key}"
+        directory.mkdir()
+        manifest["versions"][key] = {
+            "version_dir": directory.name,
+            "status": "active" if key == "2" else "inactive",
+        }
+    main._write_manifest_atomic(tmp_path, manifest)
+
+    def fail_write(*args):
+        raise OSError("cannot update manifest")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "_write_manifest_atomic", fail_write)
+        with pytest.raises(OSError, match="cannot update manifest"):
+            main._cleanup_obsolete_audio_versions(tmp_path, manifest)
+    assert all((tmp_path / f"audio_v{key}").is_dir() for key in ("1", "2", "3"))
+
+    original_remove = main.shutil.rmtree
+
+    def remove_unlocked(path, **kwargs):
+        if path.name != "audio_v1":
+            original_remove(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main.shutil, "rmtree", remove_unlocked)
+        main._cleanup_obsolete_audio_versions(tmp_path, manifest)
+    assert set(manifest["versions"]) == {"1", "2"}
+    assert manifest["versions"]["1"]["status"] == "inactive"
+    assert json.loads((tmp_path / "manifest.json").read_text()) == manifest
+    assert not (tmp_path / "audio_v3").exists()
+
+    main._cleanup_obsolete_audio_versions(tmp_path, manifest)
+    assert set(manifest["versions"]) == {"2"}
+    assert json.loads((tmp_path / "manifest.json").read_text()) == manifest
+    assert not (tmp_path / "audio_v1").exists()
+    assert (tmp_path / "audio_v2").is_dir()
 
 
 def test_d2_short_scene_validation_and_truncated_or_dropped_final_sentence():
@@ -757,7 +867,8 @@ def test_d4_rate_not_turned_into_loan_and_emi_premium_and_adjustment_reporting(m
         "Floating-rate home loan EMI changes.",
         scene_number=3,
     )
-    assert "ఫ్లోటింగ్ వడ్డీ రేటు రుణం" in loan_float
+    assert "ఫ్లోటింగ్ వడ్డీ రేటు గృహ రుణం" in loan_float
+    assert glossary.validate_telugu_glossary_compliance("Floating-rate home loan EMI changes.", loan_float) == (True, "ok")
     assert "ఈఎంఐ" in loan_float
 
     # Borrower <-> lender preserved in both directions without corruption.
@@ -857,6 +968,29 @@ def test_additional_b_sentence_segmentation_contextual_cases():
     ]
 
 
+@pytest.mark.parametrize("expected", [
+    ["Bring pens, paper, etc.", "We leave soon."],
+    ["We met in Dec.", "Jan. 12 is the next meeting."],
+    ["A. K. Rao arrived.", "Dr. S. P. Rao stayed."],
+    ["ధర రూ. 500 ఉంది.", "అతను చెల్లించాడు."],
+    ['“Ready?”', '“Yes!”', 'They left.'],
+    ['"Wait!" she said.', '"Why?"'],
+])
+def test_sentence_boundaries_in_context(expected):
+    assert text_segmentation.split_sentences(" ".join(expected)) == expected
+
+
+def test_dropped_final_sentence_without_numbers_or_glossary():
+    english = "The rain stopped. The children went outside. They played together."
+    partial = "భారీ వర్షం ఎట్టకేలకు ఆగింది. పిల్లలు ఇంటి నుంచి బయటకు వెళ్లారు."
+    assert duration_planner.validate_telugu_scene_alignment(english, partial) == (
+        False, "missing_sentences (2 vs 3 en sentences)"
+    )
+    assert duration_planner.validate_telugu_scene_alignment(
+        english, partial + " వాళ్లు కలిసి ఆడుకున్నారు."
+    ) == (True, "ok")
+
+
 def test_additional_c_caption_metadata_distinguishes_actual_and_interpolated_cues():
     events = [
         {"type": "WordBoundary", "offset": 1_000_000, "duration": 2_000_000, "text": "One"},
@@ -879,6 +1013,29 @@ def test_additional_c_caption_metadata_distinguishes_actual_and_interpolated_cue
     assert plan.reconstructed is True
     assert plan.actual_cue_count == 2
     assert plan.interpolated_cue_count == 1
+
+
+@pytest.mark.parametrize("offset", [0, 1_000_000])
+def test_duplicate_or_overlapping_offsets_mark_only_the_shifted_cue(offset):
+    events = [
+        {"text": "One", "offset": 0, "duration": 3_000_000},
+        {"text": "two", "offset": offset, "duration": 2_000_000},
+        {"text": "four", "offset": 8_000_000, "duration": 4_000_000},
+    ]
+    plan = captions.build_video_captions(
+        [{"scene_number": 1, "narration_en": "One two three four"}], [1.0], [events], "en"
+    )
+    timing = plan.scene_timings[0]
+    # Word two moves, three is synthesized, and four is clipped to the audio end.
+    assert [cue.source for cue in plan.cues] == [
+        "word_boundary", "adjusted_word_boundary", "proportional_fallback", "adjusted_word_boundary",
+    ]
+    assert plan.cues[1].start_sec == plan.cues[0].end_sec
+    assert plan.cues[-1].end_sec == 1.0
+    assert timing.valid_event_count == 3
+    for summary in (timing, plan):
+        assert summary.reconstructed and summary.strategy == "partial_word_fallback"
+        assert (summary.actual_cue_count, summary.adjusted_cue_count, summary.interpolated_cue_count) == (1, 2, 1)
 
 
 def test_stale_approval_survives_pipeline_normalization_and_keeps_machine_translation():

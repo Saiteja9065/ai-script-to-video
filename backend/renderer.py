@@ -1,7 +1,13 @@
+from contextvars import ContextVar
 import math
+import os
 import re
+import signal
 import subprocess
+from threading import Event
+import time
 from pathlib import Path
+from uuid import uuid4
 from backend.captions import VideoCaptionPlan, fit_headline_layout, write_bilingual_ass
 from backend.config import (
     DEFAULT_MOTION,
@@ -9,6 +15,7 @@ from backend.config import (
     END_FADE_DURATION,
     FFMPEG_BINARY,
     FFPROBE_BINARY,
+    RENDER_COMMAND_TIMEOUT_SECONDS,
     FONT_EN,
     FONT_TE,
     HEADLINE_MARGIN_X,
@@ -43,11 +50,55 @@ SUPPORTED_TRANSITIONS = (
 _TELUGU_RE = re.compile(r"[\u0C00-\u0C7F]")
 
 
-def _run(command: list[str]):
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"Command failed: {' '.join(command)}\n{result.stderr[-4000:]}")
-    return result.stdout
+render_cancel_event: ContextVar[Event | None] = ContextVar("render_cancel_event", default=None)
+
+
+def _stop_command(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+            )
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        process.kill()
+
+
+def _run(command: list[str]) -> str:
+    cancel = render_cancel_event.get()
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("Render cancelled during worker shutdown")
+    deadline = time.monotonic() + RENDER_COMMAND_TIMEOUT_SECONDS
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, errors="replace", start_new_session=os.name != "nt",
+    ) as process:
+        try:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("Render cancelled during worker shutdown")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"{command[0]} timed out after {RENDER_COMMAND_TIMEOUT_SECONDS}s")
+                wait_seconds = min(remaining, 0.25) if cancel is not None else remaining
+                try:
+                    stdout, stderr = process.communicate(timeout=wait_seconds)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                _stop_command(process)
+                process.communicate()
+        if process.returncode:
+            raise RuntimeError(f"Command failed: {' '.join(command)}\n{stderr[-4000:]}")
+        return stdout
 
 
 def media_duration(path: Path) -> float:
@@ -305,14 +356,24 @@ def render_video(
     audio_inputs = "".join(f"[{n + i}:a]" for i in range(n))
     filter_parts.append(f"{audio_inputs}concat=n={n}:v=0:a=1[aout]")
 
-    _run([
-        FFMPEG_BINARY, "-y", *inputs,
-        "-filter_complex", ";".join(filter_parts),
-        "-map", "[vout]", "-map", "[aout]",
-        "-r", str(VIDEO_FPS),
-        "-c:v", "libx264", "-preset", "medium", "-crf", "21",
-        "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart",
-        str(output_path),
-    ])
-    return media_duration(output_path)
+    temp_output = output_path.with_name(f"{output_path.stem}.{uuid4().hex}.part{output_path.suffix}")
+    try:
+        _run([
+            FFMPEG_BINARY, "-y", *inputs,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", "[vout]", "-map", "[aout]",
+            "-r", str(VIDEO_FPS),
+            "-c:v", "libx264", "-preset", "medium", "-crf", "21",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(temp_output),
+        ])
+        if not temp_output.is_file() or temp_output.stat().st_size <= 0:
+            raise RuntimeError(f"Rendered video file is missing or empty: {temp_output}")
+        duration = media_duration(temp_output)
+        if not math.isfinite(duration) or duration <= 0:
+            raise RuntimeError(f"Rendered video has invalid duration ({duration}): {temp_output}")
+        os.replace(str(temp_output), str(output_path))
+        return duration
+    finally:
+        temp_output.unlink(missing_ok=True)

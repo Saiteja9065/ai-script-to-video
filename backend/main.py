@@ -2,16 +2,20 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 from queue import Empty, Full, Queue
 import shutil
-from threading import Lock, Thread
+import re
+import stat
+from threading import Event, Lock, RLock, Thread
 import time
 from uuid import uuid4
 import traceback
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
+from backend.job_store import JobStore
 from backend.models import GenerateRequest
 from backend.config import (
     ASSETS_DIR,
@@ -55,21 +59,25 @@ from backend.script_analyzer import (
 from backend.captions import build_video_captions, fit_headline_layout, write_bilingual_ass
 from backend.voice import generate_voice, generate_voice_with_timings
 from backend.visuals import generate_visual
-from backend.renderer import media_duration, render_video
+from backend.renderer import media_duration, render_cancel_event, render_video
 
 _ORIGINAL_GENERATE_VOICE = generate_voice
 
 STORYBOARD_SCHEMA_VERSION = "2.0"
+JOB_RESULT_SCHEMA_VERSION = "1.0"
+JOB_RESULT_FILENAME = "job_result.json"
+MAX_JOB_RESULT_BYTES = 64 * 1024
 
 @asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
     global _shutting_down
     with _worker_lock:
         _shutting_down = False
+        _restore_jobs()
     try:
         yield
     finally:
-        shutdown_worker(wait=True, timeout=5.0, cancel_queued=True)
+        shutdown_worker(wait=True, timeout=5.0, cancel_queued=True, preserve_queued=True)
 
 
 app = FastAPI(title="AI Script-to-Video Generator", version="0.1.0", lifespan=_app_lifespan)
@@ -77,24 +85,88 @@ _jobs: dict[str, dict] = {}
 _jobs_lock = Lock()
 _SHUTDOWN_SENTINEL = object()
 _job_queue: Queue = Queue(maxsize=JOB_QUEUE_MAXSIZE)
-_worker_lock = Lock()
+_worker_lock = RLock()
 _worker_thread: Thread | None = None
+_worker_cancel = Event()
 _shutting_down = False
+
+
+def _store() -> JobStore:
+    return JobStore(JOBS_DIR.parent / "app.db")
+
+
+def _update_job(job_id: str, **changes) -> None:
+    """Caller holds _jobs_lock. Publish the durable state before updating the live cache."""
+    snapshot = {**_jobs[job_id], **changes, "job_id": job_id}
+    _store().save(snapshot)
+    _jobs[job_id] = snapshot
+
+
+def _legacy_completed_job(job_id: str) -> dict | None:
+    if not _is_valid_job_id(job_id):
+        return None
+    root = JOBS_DIR.resolve()
+    directory = (root / job_id).resolve()
+    if directory != root / job_id:
+        return None
+    record = _load_verified_job_result(directory, job_id, raise_on_io_error=True)
+    if record is None:
+        return None
+    for output in record["outputs"].values():
+        candidate = directory / output["filename"]
+        if candidate.resolve() != Path(output["path"]) or not _is_nonempty_regular_file(candidate):
+            return None
+    return {"job_id": job_id, "status": "completed", "message": "Video generation completed",
+            "outputs": record["outputs"], "warnings": [], "error": None}
+
+
+def _restore_jobs() -> None:
+    """Restore pending work before opening admission; the service owns one worker."""
+    global _job_queue
+    if _worker_thread is not None and _worker_thread.is_alive():
+        raise RuntimeError("Previous job worker is still running")
+    capacity = _job_queue.maxsize
+    pending = Queue()
+    with _jobs_lock:
+        _jobs.clear()
+        for job, request in _store().unfinished():
+            jid = job["job_id"]
+            _jobs[jid] = job
+            if job["status"] == "queued":
+                try:
+                    pending.put_nowait((jid, GenerateRequest.model_validate_json(request)))
+                except ValueError:
+                    _update_job(jid, status="failed", message="Recovery failed", error="Saved job request is invalid.")
+                continue
+            completed = _legacy_completed_job(jid)
+            if completed:
+                _update_job(jid, status="completed", message=completed["message"], outputs=completed["outputs"], error=None)
+            else:
+                _update_job(jid, status="interrupted", message="Generation was interrupted",
+                            error="The backend stopped during generation. Submit the script again to retry.")
+    # Older queues may exceed a newly reduced capacity. Drain them in order;
+    # new submissions observe the current limit.
+    pending.maxsize = capacity
+    _job_queue = pending
+    if not pending.empty():
+        _ensure_worker_started()
 
 
 def _mark_job_failed_if_active(job_id: str, reason: str) -> None:
     with _jobs_lock:
         job = _jobs.get(job_id)
         if job is not None and job.get("status") in ("queued", "processing"):
-            job.update(
+            _update_job(
+                job_id,
                 status="failed",
                 message="Video generation failed",
                 error=reason,
             )
 
 
-def _job_worker_loop() -> None:
+def _job_worker_loop(cancel: Event) -> None:
     """Process queued video generation jobs sequentially on a single bounded worker."""
+    render_cancel_event.set(cancel)
     while True:
         item = _job_queue.get()
         if item is _SHUTDOWN_SENTINEL:
@@ -111,7 +183,7 @@ def _job_worker_loop() -> None:
 
 
 def _ensure_worker_started() -> Thread:
-    global _worker_thread
+    global _worker_thread, _worker_cancel
     with _worker_lock:
         if _shutting_down:
             raise HTTPException(
@@ -119,8 +191,10 @@ def _ensure_worker_started() -> Thread:
                 detail="Worker is shutting down and cannot accept new jobs.",
             )
         if _worker_thread is None or not _worker_thread.is_alive():
+            _worker_cancel = Event()
             _worker_thread = Thread(
                 target=_job_worker_loop,
+                args=(_worker_cancel,),
                 name="video-job-worker",
                 daemon=True,
             )
@@ -129,23 +203,23 @@ def _ensure_worker_started() -> Thread:
 
 
 def _enqueue_job(job_id: str, request: GenerateRequest) -> None:
-    _ensure_worker_started()
-    try:
+    with _worker_lock:
+        _ensure_worker_started()
+        if _job_queue.full():
+            raise HTTPException(status_code=429, detail=f"Job queue is full (capacity {_job_queue.maxsize}). Please retry shortly.")
+        with _jobs_lock:
+            _store().create(_jobs[job_id], request.model_dump_json())
         _job_queue.put_nowait((job_id, request))
-    except Full as exc:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Job queue is full (capacity {_job_queue.maxsize}). Please retry shortly.",
-        ) from exc
 
 
-def shutdown_worker(*, wait: bool = True, timeout: float = 5.0, cancel_queued: bool = True) -> None:
+def shutdown_worker(*, wait: bool = True, timeout: float = 5.0, cancel_queued: bool = True, preserve_queued: bool = False) -> None:
     """Gracefully stop the single worker thread and fail any unstarted queued jobs cleanly."""
     global _shutting_down, _worker_thread
     with _worker_lock:
         _shutting_down = True
         worker = _worker_thread
         if cancel_queued:
+            _worker_cancel.set()
             drained: list[tuple[str, GenerateRequest]] = []
             while True:
                 try:
@@ -157,11 +231,9 @@ def shutdown_worker(*, wait: bool = True, timeout: float = 5.0, cancel_queued: b
                     continue
                 drained.append(queued_item)
                 _job_queue.task_done()
-            for q_job_id, _ in drained:
-                _mark_job_failed_if_active(
-                    q_job_id,
-                    "Worker shut down before queued job started.",
-                )
+            if not preserve_queued:
+                for q_job_id, _ in drained:
+                    _mark_job_failed_if_active(q_job_id, "Worker shut down before queued job started.")
         if worker is not None and worker.is_alive():
             try:
                 _job_queue.put_nowait(_SHUTDOWN_SENTINEL)
@@ -375,6 +447,7 @@ def _call_analyze_script(
     request: GenerateRequest,
     profiler: StageProfiler | None = None,
     translation_report: dict | None = None,
+    warnings: list[str] | None = None,
 ) -> list[dict]:
     sig = inspect.signature(analyze_script)
     kwargs: dict = {}
@@ -394,6 +467,8 @@ def _call_analyze_script(
         kwargs["approved_source_hashes"] = request.approved_source_hashes
     if "translation_report" in sig.parameters and translation_report is not None:
         kwargs["translation_report"] = translation_report
+    if "warnings" in sig.parameters:
+        kwargs["warnings"] = warnings
     return analyze_script(request.script, request.max_scenes, **kwargs)
 
 
@@ -428,7 +503,9 @@ def _call_render_video(
     return render_video(render_scenes, audio_paths, image_paths, output_path, **kwargs)
 
 
-def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> list[dict]:
+def _normalize_planned_scenes(
+    scenes: list[dict], request: GenerateRequest, warnings: list[str] | None = None,
+) -> list[dict]:
     ext_hashes = getattr(request, "approved_source_hashes", None)
     if request.approved_telugu or request.approved_headlines_te or ext_hashes:
         scenes = apply_approved_telugu(
@@ -436,6 +513,7 @@ def _normalize_planned_scenes(scenes: list[dict], request: GenerateRequest) -> l
             request.approved_telugu,
             request.approved_headlines_te,
             approved_source_hashes=ext_hashes,
+            warnings=warnings if request.generate_telugu else None,
         )
     normalized_scenes = []
     for idx, scene in enumerate(scenes, start=1):
@@ -694,7 +772,10 @@ def _activate_audio_version(
     updated_manifest = {
         "active_version": version,
         "versions": {
-            **manifest.get("versions", {}),
+            **{
+                key: {**record, "status": "inactive"}
+                for key, record in manifest["versions"].items()
+            },
             str(version): {
                 "version_dir": version_dir.name,
                 "languages": lang_records,
@@ -708,12 +789,30 @@ def _activate_audio_version(
     return manifest
 
 
-def _cleanup_obsolete_audio_versions(job_dir: Path, active_version: int) -> None:
-    """Remove superseded audio_v* directories only after rendering has completed."""
-    keep_name = f"audio_v{active_version}"
+def _cleanup_obsolete_audio_versions(job_dir: Path, manifest: dict) -> None:
+    """Unlist superseded versions before deleting their audio after rendering."""
+    active_key = str(manifest["active_version"])
+    versions = manifest["versions"]
+    retained = {active_key: versions[active_key]}
+    if retained != versions:
+        _write_manifest_atomic(job_dir, {**manifest, "versions": retained})
+        manifest["versions"] = retained
+
+    # A cleanup retry also removes unlisted candidates left by an interrupted attempt.
     for child in job_dir.glob("audio_v*"):
-        if child.is_dir() and child.name != keep_name:
+        key = child.name.removeprefix("audio_v")
+        if key.isdecimal() and key != active_key and child.is_dir():
             shutil.rmtree(child, ignore_errors=True)
+
+    # A locked directory can survive best-effort deletion on Windows.
+    survivors = {
+        key: {**record, "status": "inactive"} for key, record in versions.items()
+        if key != active_key and (job_dir / f"audio_v{key}").is_dir()
+    }
+    if survivors:
+        remaining = {**retained, **survivors}
+        _write_manifest_atomic(job_dir, {**manifest, "versions": remaining})
+        manifest["versions"] = remaining
 
 
 def _run_atomic_adjustment_attempt(
@@ -744,7 +843,7 @@ def _run_atomic_adjustment_attempt(
         else:
             raw_candidate = candidate_builder()
 
-        candidate_scenes = _normalize_planned_scenes(raw_candidate, request)
+        candidate_scenes = _normalize_planned_scenes(raw_candidate, request, warnings)
         if request.generate_telugu and any(
             not validate_final_telugu_scene(s)[0] for s in candidate_scenes
         ):
@@ -784,22 +883,28 @@ def _run_atomic_adjustment_attempt(
             candidate_scenes,
             require_physical_files=True,
         )
-        audio_by_lang.clear()
-        audio_by_lang.update(candidate_all_audio)
-        if attempt_report.get("normalizations"):
-            existing_norms = list(translation_report.get("normalizations") or [])
-            existing_norms.extend(attempt_report["normalizations"])
-            translation_report["normalizations"] = existing_norms
-        attempt_meta["audio_version"] = candidate_version
-        attempt_meta["adjusted_duration_seconds"] = round(sum(audio_by_lang[language][1]), 3)
-        attempt_meta["status"] = "completed"
-        return candidate_scenes, candidate_version
     except Exception as exc:
+        # Only the published manifest can authorize rollback. An error from
+        # activation itself may have occurred after os.replace succeeded.
+        published = json.loads((job_dir / "manifest.json").read_text(encoding="utf-8"))
+        if published["active_version"] != current_version:
+            raise
         shutil.rmtree(candidate_dir, ignore_errors=True)
         attempt_meta["status"] = "failed"
         attempt_meta["error"] = str(exc)
         warnings.append(f"{failure_prefix} ({exc}); keeping initial narration.")
         return scenes, current_version
+
+    audio_by_lang.clear()
+    audio_by_lang.update(candidate_all_audio)
+    if attempt_report.get("normalizations"):
+        existing_norms = list(translation_report.get("normalizations") or [])
+        existing_norms.extend(attempt_report["normalizations"])
+        translation_report["normalizations"] = existing_norms
+    attempt_meta["audio_version"] = candidate_version
+    attempt_meta["adjusted_duration_seconds"] = round(sum(audio_by_lang[language][1]), 3)
+    attempt_meta["status"] = "completed"
+    return candidate_scenes, candidate_version
 
 
 def _verify_render_consistency(
@@ -858,7 +963,11 @@ def root():
 def _process_job(job_id: str, request: GenerateRequest):
     job_dir = JOBS_DIR / job_id
     asset_dir = ASSETS_DIR / job_id
+    warnings: list[str] = []
     try:
+        with _jobs_lock:
+            _update_job(job_id, status="processing", message="Analyzing script")
+
         job_dir.mkdir(parents=True, exist_ok=True)
         asset_dir.mkdir(parents=True, exist_ok=True)
         languages = []
@@ -870,12 +979,9 @@ def _process_job(job_id: str, request: GenerateRequest):
             raise ValueError("Select at least one narration language")
 
         profiler = StageProfiler()
-        with _jobs_lock:
-            _jobs[job_id].update(status="processing", message="Analyzing script")
-
         translation_report: dict = {}
-        scenes = _call_analyze_script(request, profiler=profiler, translation_report=translation_report)
-        scenes = _normalize_planned_scenes(scenes, request)
+        scenes = _call_analyze_script(request, profiler=profiler, translation_report=translation_report, warnings=warnings)
+        scenes = _normalize_planned_scenes(scenes, request, warnings)
 
         if request.generate_telugu and any(
             not validate_final_telugu_scene(scene)[0] or scene.get("telugu_status") == "unresolved"
@@ -893,6 +999,7 @@ def _process_job(job_id: str, request: GenerateRequest):
             scenes,
             performance_profile=profiler.to_dict(),
             translation_report=translation_report,
+            warnings=warnings,
         )
 
         # Create shared text-free visual assets once, then reuse them for both language exports.
@@ -903,7 +1010,6 @@ def _process_job(job_id: str, request: GenerateRequest):
 
         audio_by_lang: dict[str, tuple[list[Path], list[float], list[str], list[list[dict]]]] = {}
         adjustment_attempts: list[dict] = []
-        warnings: list[str] = []
         target_dur = request.target_duration_seconds
         active_version = 1
         manifest: dict = {"active_version": 0, "versions": {}}
@@ -912,7 +1018,7 @@ def _process_job(job_id: str, request: GenerateRequest):
         ref_lang, ref_label = languages[0]
         v1_dir = _audio_version_dir(job_dir, active_version)
         with _jobs_lock:
-            _jobs[job_id].update(message=f"Generating {ref_label} narration")
+            _update_job(job_id, message=f"Generating {ref_label} narration")
         audio_by_lang[ref_lang] = _synthesize_language_audio(
             scenes,
             ref_lang,
@@ -948,7 +1054,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                 }
                 adjustment_attempts.append(attempt_meta)
                 with _jobs_lock:
-                    _jobs[job_id].update(message="Expanding narration length toward target duration")
+                    _update_job(job_id, message="Expanding narration length toward target duration")
                 scenes, active_version = _run_atomic_adjustment_attempt(
                     attempt_meta=attempt_meta,
                     current_version=active_version,
@@ -984,7 +1090,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                 }
                 adjustment_attempts.append(attempt_meta)
                 with _jobs_lock:
-                    _jobs[job_id].update(message="Tightening generated expansion toward target duration")
+                    _update_job(job_id, message="Tightening generated expansion toward target duration")
                 scenes, active_version = _run_atomic_adjustment_attempt(
                     attempt_meta=attempt_meta,
                     current_version=active_version,
@@ -1014,7 +1120,7 @@ def _process_job(job_id: str, request: GenerateRequest):
         active_dir = _audio_version_dir(job_dir, active_version)
         for language, label in languages[1:]:
             with _jobs_lock:
-                _jobs[job_id].update(message=f"Generating {label} narration")
+                _update_job(job_id, message=f"Generating {label} narration")
             audio_by_lang[language] = _synthesize_language_audio(
                 scenes,
                 language,
@@ -1053,7 +1159,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                 }
                 adjustment_attempts.append(attempt_meta)
                 with _jobs_lock:
-                    _jobs[job_id].update(message="Tightening Telugu phrasing toward target duration")
+                    _update_job(job_id, message="Tightening Telugu phrasing toward target duration")
                 scenes, active_version = _run_atomic_adjustment_attempt(
                     attempt_meta=attempt_meta,
                     current_version=active_version,
@@ -1102,7 +1208,7 @@ def _process_job(job_id: str, request: GenerateRequest):
         captions_meta: dict[str, dict] = {}
         for language, label in languages:
             with _jobs_lock:
-                _jobs[job_id].update(message=f"Rendering {label} video")
+                _update_job(job_id, message=f"Rendering {label} video")
             output_path = job_dir / f"{label}.mp4"
             ass_path = job_dir / f"{label}.ass"
             render_scenes = _prepare_render_scenes(scenes, language, warnings=warnings)
@@ -1146,6 +1252,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                 "caption_strategy": caption_plan.strategy,
                 "caption_reconstructed": caption_plan.reconstructed,
                 "caption_actual_cue_count": caption_plan.actual_cue_count,
+                "caption_adjusted_cue_count": caption_plan.adjusted_cue_count,
                 "caption_interpolated_cue_count": caption_plan.interpolated_cue_count,
                 "caption_ass_file": ass_path.name,
                 "caption_cue_count": len(caption_plan.cues),
@@ -1157,6 +1264,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                 "strategy": caption_plan.strategy,
                 "reconstructed": caption_plan.reconstructed,
                 "actual_cue_count": caption_plan.actual_cue_count,
+                "adjusted_cue_count": caption_plan.adjusted_cue_count,
                 "interpolated_cue_count": caption_plan.interpolated_cue_count,
                 "ass_file": ass_path.name,
                 "cue_count": len(caption_plan.cues),
@@ -1169,6 +1277,7 @@ def _process_job(job_id: str, request: GenerateRequest):
                         "raw_event_count": st.raw_event_count,
                         "valid_event_count": st.valid_event_count,
                         "actual_cue_count": st.actual_cue_count,
+                        "adjusted_cue_count": st.adjusted_cue_count,
                         "interpolated_cue_count": st.interpolated_cue_count,
                     }
                     for st in caption_plan.scene_timings
@@ -1194,10 +1303,14 @@ def _process_job(job_id: str, request: GenerateRequest):
         )
 
         # Clean up superseded audio_v* folders only after rendering and storyboard save finish.
-        _cleanup_obsolete_audio_versions(job_dir, active_version)
+        _cleanup_obsolete_audio_versions(job_dir, manifest)
+
+        # Publish persistent completion metadata atomically before marking the job completed in memory.
+        _write_job_result_atomic(job_dir, job_id, outputs)
 
         with _jobs_lock:
-            _jobs[job_id].update(
+            _update_job(
+                job_id,
                 status="completed",
                 message="Video generation completed",
                 outputs=outputs,
@@ -1210,16 +1323,21 @@ def _process_job(job_id: str, request: GenerateRequest):
             )
     except ScenePlanningWarning as exc:
         with _jobs_lock:
-            _jobs[job_id].update(
+            _update_job(
+                job_id,
                 status="failed",
                 message="Video generation failed: Telugu translation unavailable",
                 error=str(exc),
-                warnings=[str(exc)],
+                warnings=[*warnings, str(exc)],
             )
     except Exception as exc:
         traceback.print_exc()
         with _jobs_lock:
-            _jobs[job_id].update(status="failed", message="Video generation failed", error=str(exc))
+            cancel = render_cancel_event.get()
+            interrupted = cancel is not None and cancel.is_set()
+            _update_job(job_id, status="interrupted" if interrupted else "failed",
+                        message="Generation was interrupted" if interrupted else "Video generation failed",
+                        error=str(exc), warnings=warnings)
 
 
 @app.post("/generate")
@@ -1247,44 +1365,515 @@ def generate(request: GenerateRequest):
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str):
+    if not _is_valid_job_id(job_id):
+        raise HTTPException(status_code=404, detail="Job not found")
     with _jobs_lock:
-        job = _jobs.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found. Job state is currently in memory.")
+        job = _jobs.get(job_id) or _store().get(job_id)
+        if job is None:
+            try:
+                job = _legacy_completed_job(job_id)
+            except OSError as exc:
+                raise HTTPException(status_code=503, detail="Job storage unavailable") from exc
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
         response = dict(job)
-        response["outputs"] = {
-            name: value["path"] if isinstance(value, dict) and "path" in value else value
-            for name, value in job.get("outputs", {}).items()
+    details = {}
+    for language, output in job.get("outputs", {}).items():
+        item = dict(output) if isinstance(output, dict) else {"path": output}
+        filename = Path(item.get("filename") or item["path"]).name
+        item.pop("path", None)
+        item.pop("relative_path", None)
+        item.pop("download_url", None)
+        details[language] = {**_public_job_value(item), "filename": filename, "download_url": f"/jobs/{job_id}/download/{filename}"}
+    response = _public_job_value({key: value for key, value in response.items() if key != "outputs"})
+    response["outputs"] = {lang: item["filename"] for lang, item in details.items()}
+    response["output_details"] = details
+    return response
+
+
+# Subprocess diagnostics can contain an entire command line with multiple paths.
+_LOCAL_PATH = re.compile(r"""[A-Za-z]:[\\/]|\\\\[^\\]|(?:^|[\s'"=:(])/(?!/)[^\s/]""")
+
+
+def _public_job_value(value):
+    if isinstance(value, dict):
+        return {key: _public_job_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_public_job_value(item) for item in value]
+    if isinstance(value, str) and _LOCAL_PATH.search(value):
+        return "Local file operation (details omitted)."
+    return value
+
+
+def _is_valid_job_id(job_id: object) -> bool:
+    """Return True if job_id is a safe single path-component identifier."""
+    if not isinstance(job_id, str) or not job_id:
+        return False
+    return (
+        Path(job_id).name == job_id
+        and job_id not in {".", ".."}
+        and "/" not in job_id
+        and "\\" not in job_id
+    )
+
+
+def _parse_positive_finite_duration(value: object) -> float | None:
+    """Return a positive finite float duration, or None for invalid/non-numeric/overflowing values."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        numeric = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric) or numeric <= 0:
+        return None
+    return numeric
+
+
+def _write_job_result_atomic(job_dir: Path, job_id: str, outputs: dict[str, dict]) -> Path:
+    """Persist completed job output registry atomically to storage/jobs/{job_id}/job_result.json."""
+    if not _is_valid_job_id(job_id):
+        raise RuntimeError(f"Invalid job ID for persistence: {job_id!r}")
+    if not isinstance(outputs, dict) or not outputs:
+        raise RuntimeError("Cannot persist job result with empty outputs")
+    job_dir_resolved = job_dir.resolve()
+    persisted_outputs: dict[str, dict] = {}
+    for label, details in outputs.items():
+        if not isinstance(label, str) or not label.strip() or not isinstance(details, dict):
+            raise RuntimeError(f"Invalid output metadata for {label!r}")
+        raw_path = details.get("path")
+        filename = str(details.get("filename") or (Path(raw_path).name if raw_path else "")).strip()
+        if Path(filename).name != filename or not filename.endswith(".mp4") or filename.endswith(".part.mp4"):
+            raise RuntimeError(f"Invalid output filename for persistence: {filename!r}")
+        target_path = Path(raw_path).resolve() if raw_path else (job_dir_resolved / filename).resolve()
+        try:
+            rel_path = target_path.relative_to(job_dir_resolved).as_posix()
+        except ValueError as exc:
+            raise RuntimeError(f"Output path {target_path} escapes job directory {job_dir_resolved}") from exc
+        if target_path.name != filename:
+            raise RuntimeError(
+                f"Output filename {filename!r} does not match resolved path basename {target_path.name!r}"
+            )
+        duration_seconds = _parse_positive_finite_duration(details.get("duration_seconds"))
+        if duration_seconds is None:
+            raise RuntimeError(f"Invalid output duration for {label}: {details.get('duration_seconds')!r}")
+        persisted_outputs[label] = {
+            "filename": filename,
+            "relative_path": rel_path,
+            "duration_seconds": duration_seconds,
+            "audio_duration_seconds": details.get("audio_duration_seconds"),
+            "target_duration_seconds": details.get("target_duration_seconds"),
+            "within_tolerance": details.get("within_tolerance"),
+            "deviation_seconds": details.get("deviation_seconds"),
+            "audio_version": details.get("audio_version"),
         }
-        response["output_details"] = {
-            name: {key: item for key, item in value.items() if key != "path"}
-            for name, value in job.get("outputs", {}).items() if isinstance(value, dict)
+
+    payload = {
+        "schema_version": JOB_RESULT_SCHEMA_VERSION,
+        "job_id": job_id,
+        "status": "completed",
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "outputs": persisted_outputs,
+    }
+    result_path = job_dir / JOB_RESULT_FILENAME
+    tmp_path = job_dir / f"{JOB_RESULT_FILENAME}.{uuid4().hex}.tmp"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(result_path))
+        return result_path
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _load_verified_job_result(
+    job_dir: Path,
+    expected_job_id: str,
+    *,
+    raise_on_io_error: bool = False,
+) -> dict | None:
+    """Load and strictly validate job_result.json for a job absent from _jobs."""
+    if not _is_valid_job_id(expected_job_id):
+        return None
+    try:
+        job_dir_resolved = job_dir.resolve()
+        result_path = job_dir_resolved / JOB_RESULT_FILENAME
+        result_resolved = result_path.resolve()
+        result_resolved.relative_to(job_dir_resolved)
+        if not _has_regular_file(
+            result_resolved,
+            require_nonempty=False,
+            raise_on_io_error=raise_on_io_error,
+        ):
+            return None
+        with result_resolved.open("rb") as stream:
+            payload = stream.read(MAX_JOB_RESULT_BYTES + 1)
+        if len(payload) > MAX_JOB_RESULT_BYTES:
+            return None
+        data = json.loads(payload.decode("utf-8"))
+    except (FileNotFoundError, NotADirectoryError, ValueError, RecursionError):
+        return None
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema_version") != JOB_RESULT_SCHEMA_VERSION:
+        return None
+    if data.get("job_id") != expected_job_id:
+        return None
+    if data.get("status") != "completed":
+        return None
+
+    raw_outputs = data.get("outputs")
+    if not isinstance(raw_outputs, dict) or not raw_outputs:
+        return None
+
+    verified_outputs: dict[str, dict] = {}
+    for label, entry in raw_outputs.items():
+        if not isinstance(label, str) or not label.strip() or not isinstance(entry, dict):
+            return None
+        filename = entry.get("filename")
+        rel_path = entry.get("relative_path")
+        if not isinstance(filename, str) or not isinstance(rel_path, str):
+            return None
+        if (
+            not filename
+            or Path(filename).name != filename
+            or not filename.endswith(".mp4")
+            or filename.endswith(".part.mp4")
+        ):
+            return None
+        if not rel_path or Path(rel_path).is_absolute():
+            return None
+        try:
+            resolved = (job_dir_resolved / rel_path).resolve()
+            resolved.relative_to(job_dir_resolved)
+        except ValueError:
+            return None
+        except OSError:
+            if raise_on_io_error:
+                raise
+            return None
+        if resolved.name != filename:
+            return None
+        dur = _parse_positive_finite_duration(entry.get("duration_seconds"))
+        if dur is None:
+            return None
+        verified_outputs[label] = {
+            "path": str(resolved),
+            "filename": filename,
+            "relative_path": rel_path,
+            "duration_seconds": dur,
         }
-        return response
+
+    if not verified_outputs:
+        return None
+    return {
+        "schema_version": JOB_RESULT_SCHEMA_VERSION,
+        "job_id": expected_job_id,
+        "status": "completed",
+        "outputs": verified_outputs,
+    }
+
+
+def _is_registered_job_output(
+    job: dict,
+    filename: str,
+    candidate: Path,
+    *,
+    raise_on_io_error: bool = False,
+) -> bool:
+    """Return True if filename resolves to a registered output artifact for job."""
+    outputs = job.get("outputs")
+    if not isinstance(outputs, dict) or not outputs:
+        return False
+    try:
+        resolved_candidate = candidate.resolve()
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return False
+    for value in outputs.values():
+        if isinstance(value, dict):
+            reg_path = value.get("path")
+            if reg_path:
+                try:
+                    if Path(reg_path).resolve() == resolved_candidate:
+                        return True
+                except OSError:
+                    if raise_on_io_error:
+                        raise
+                    continue
+            elif value.get("filename") == filename:
+                return True
+        elif isinstance(value, str) and value:
+            try:
+                if Path(value).resolve() == resolved_candidate or value == filename:
+                    return True
+            except OSError:
+                if raise_on_io_error:
+                    raise
+                continue
+    return False
+
+
+def _snapshot_job_auth(job: dict) -> dict:
+    """Copy authorization-relevant fields (status and outputs) under _jobs_lock."""
+    raw_outputs = job.get("outputs")
+    if isinstance(raw_outputs, dict):
+        outputs_copy = {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in raw_outputs.items()
+        }
+    else:
+        outputs_copy = {}
+    return {
+        "status": job.get("status"),
+        "outputs": outputs_copy,
+    }
+
+
+def _has_directory(
+    path: Path,
+    *,
+    raise_on_io_error: bool = False,
+) -> bool:
+    """Return True if path is an existing directory, suppressing only missing-path errors unless raise_on_io_error is False."""
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return False
+    return stat.S_ISDIR(st.st_mode)
+
+
+def _has_regular_file(
+    path: Path,
+    *,
+    require_nonempty: bool = True,
+    raise_on_io_error: bool = False,
+) -> bool:
+    """Return True if path is an existing regular file, optionally requiring non-zero size."""
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    return st.st_size > 0 if require_nonempty else True
+
+
+def _is_nonempty_regular_file(
+    path: Path,
+    *,
+    raise_on_io_error: bool = False,
+) -> bool:
+    """Return True if path is an existing regular non-empty file."""
+    return _has_regular_file(
+        path,
+        require_nonempty=True,
+        raise_on_io_error=raise_on_io_error,
+    )
+
 
 def _find_download(filename: str, job_id: str | None = None) -> Path:
-    # Restrict downloads to known job output files.
-    if Path(filename).name != filename or not filename.endswith(".mp4"):
+    # Restrict downloads to completed, registered job output files (never temp .part.mp4 files).
+    if Path(filename).name != filename or not filename.endswith(".mp4") or filename.endswith(".part.mp4"):
         raise HTTPException(status_code=400, detail="Invalid filename")
+
+    try:
+        jobs_root = JOBS_DIR.resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Job storage unavailable.") from exc
+
     if job_id is not None:
-        if Path(job_id).name != job_id or job_id in {".", ".."}:
+        if not _is_valid_job_id(job_id):
             raise HTTPException(status_code=400, detail="Invalid job ID")
-        candidate = (JOBS_DIR / job_id / filename).resolve()
+        job_dir = JOBS_DIR / job_id
         try:
-            candidate.relative_to(JOBS_DIR.resolve())
-        except ValueError:
+            job_dir_resolved = job_dir.resolve()
+            job_dir_resolved.relative_to(jobs_root)
+            if job_dir_resolved != jobs_root / job_id:
+                raise ValueError("Job directory symlink alias")
+            candidate = (job_dir_resolved / filename).resolve()
+            candidate.relative_to(job_dir_resolved)
+            candidate.relative_to(jobs_root)
+        except (OSError, ValueError):
             raise HTTPException(status_code=400, detail="Invalid download path")
-        matches = [candidate]
-    else:
-        matches = list(JOBS_DIR.glob(f"*/{filename}"))
-    if not matches or not matches[0].is_file():
-        raise HTTPException(status_code=404, detail="File not found")
-    if job_id is None and len(matches) > 1:
+
+        with _jobs_lock:
+            job = _jobs.get(job_id)
+            if job is None:
+                saved = _store().get(job_id)
+                if saved and saved["status"] != "completed":
+                    job = saved
+            job_snapshot = _snapshot_job_auth(job) if job is not None else None
+        if job_snapshot is not None:
+            if job_snapshot.get("status") != "completed":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Job output is not ready until completion (status: {job_snapshot.get('status')}).",
+                )
+            auth_record = job_snapshot
+        else:
+            auth_record = _load_verified_job_result(job_dir_resolved, job_id)
+            if auth_record is None:
+                raise HTTPException(status_code=404, detail="Job not found")
+
+        if not _is_registered_job_output(auth_record, filename, candidate):
+            raise HTTPException(status_code=404, detail="File not found")
+        if not _is_nonempty_regular_file(candidate):
+            raise HTTPException(status_code=404, detail="File not found")
+        return candidate
+
+    with _jobs_lock:
+        jobs_snapshot = {
+            jid: _snapshot_job_auth(j)
+            for jid, j in _jobs.items()
+        }
+
+    processing_matches: list[tuple[str, object]] = []
+    for jid, job_snapshot in jobs_snapshot.items():
+        if not _is_valid_job_id(jid):
+            continue
+        if job_snapshot.get("status") not in ("queued", "processing"):
+            # Safely irrelevant to active-render collision detection: only in-memory
+            # queued/processing jobs represent an active render in this process.
+            continue
+        try:
+            job_dir_resolved = (JOBS_DIR / jid).resolve()
+            job_dir_resolved.relative_to(jobs_root)
+            if job_dir_resolved != jobs_root / jid:
+                continue
+            disk_candidate = job_dir_resolved / filename
+            resolved_candidate = disk_candidate.resolve()
+            resolved_candidate.relative_to(job_dir_resolved)
+            resolved_candidate.relative_to(jobs_root)
+            has_active_file = _has_regular_file(
+                resolved_candidate,
+                require_nonempty=False,
+                raise_on_io_error=True,
+            )
+        except ValueError:
+            continue
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to inspect active job output safely.",
+            ) from exc
+        if has_active_file:
+            processing_matches.append((jid, job_snapshot.get("status")))
+
+    if processing_matches:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job output is not ready until completion (status: {processing_matches[0][1]}).",
+        )
+
+    completed_matches: list[Path] = []
+    for jid, job_snapshot in jobs_snapshot.items():
+        if not _is_valid_job_id(jid):
+            continue
+        if job_snapshot.get("status") != "completed":
+            continue
+        try:
+            job_dir_resolved = (JOBS_DIR / jid).resolve()
+            job_dir_resolved.relative_to(jobs_root)
+            if job_dir_resolved != jobs_root / jid:
+                continue
+            candidate = (job_dir_resolved / filename).resolve()
+            candidate.relative_to(job_dir_resolved)
+            candidate.relative_to(jobs_root)
+            is_registered = _is_registered_job_output(
+                job_snapshot, filename, candidate, raise_on_io_error=True
+            )
+            if not is_registered:
+                continue
+            has_output = _is_nonempty_regular_file(candidate, raise_on_io_error=True)
+        except ValueError:
+            continue
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to inspect completed job output safely.",
+            ) from exc
+        if has_output:
+            completed_matches.append(candidate)
+
+    try:
+        jobs_dir_exists = _has_directory(JOBS_DIR, raise_on_io_error=True)
+        persisted_dirs = list(JOBS_DIR.iterdir()) if jobs_dir_exists else []
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to enumerate persisted job storage safely.",
+        ) from exc
+
+    for job_dir in persisted_dirs:
+        jid = job_dir.name
+        if not _is_valid_job_id(jid) or jid in jobs_snapshot:
+            # Entries already tracked in jobs_snapshot were evaluated above;
+            # invalid names cannot correspond to valid job IDs.
+            continue
+        try:
+            is_dir = _has_directory(job_dir, raise_on_io_error=True)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to inspect persisted job directory safely.",
+            ) from exc
+        if not is_dir:
+            continue
+        try:
+            job_dir_resolved = job_dir.resolve()
+            job_dir_resolved.relative_to(jobs_root)
+            if job_dir_resolved != jobs_root / jid:
+                continue
+            persisted = _load_verified_job_result(job_dir_resolved, jid, raise_on_io_error=True)
+            if persisted is None:
+                continue
+            saved = _store().get(jid)
+            if saved and saved["status"] != "completed":
+                continue
+            candidate = (job_dir_resolved / filename).resolve()
+            candidate.relative_to(job_dir_resolved)
+            candidate.relative_to(jobs_root)
+            is_registered = _is_registered_job_output(
+                persisted, filename, candidate, raise_on_io_error=True
+            )
+            if not is_registered:
+                continue
+            has_output = _is_nonempty_regular_file(candidate, raise_on_io_error=True)
+        except ValueError:
+            continue
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to inspect persisted job output safely.",
+            ) from exc
+        if has_output:
+            completed_matches.append(candidate)
+
+    if len(completed_matches) > 1:
         raise HTTPException(
             status_code=409,
             detail="Multiple jobs contain this filename. Use /jobs/{job_id}/download/{filename}.",
         )
-    return matches[0]
+    if len(completed_matches) == 1:
+        return completed_matches[0]
+    raise HTTPException(status_code=404, detail="File not found")
 
 
 @app.get("/download/{filename}")

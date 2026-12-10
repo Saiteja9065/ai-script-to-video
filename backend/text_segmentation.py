@@ -8,16 +8,27 @@ _DOT_SENTINEL = "\uE000"
 
 # Titles, currency markers, and common abbreviations that must not trigger sentence breaks.
 _NON_TERMINAL_ABBR_RE = re.compile(
-    r"\b(Rs|Re|Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|Co|Inc|Ltd|Pvt|No|Nos|approx|etc|vs|Fig|fig|Sec|sec|Ch|ch|Vol|vol|Jan|Feb|Mar|Apr|Aug|Sep|Sept|Oct|Nov|Dec)\.",
+    r"\b(Rs|Re|Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|Co|Inc|Ltd|Pvt|No|Nos|approx|vs|Fig|fig|Sec|sec|Ch|ch|Vol|vol)\.",
     re.IGNORECASE,
 )
 _MULTI_DOT_ABBR_RE = re.compile(r"\b(?:[A-Za-z]\.){2,}")
-_CHAINED_INITIAL_RE = re.compile(r"\b([A-Z])\.(?=\s+[A-Z]\.)")
+# Protect the entire initial chain, including the period before the surname.
+_CHAINED_INITIAL_RE = re.compile(r"\b(?:[A-Z]\.\s+)+[A-Z]\.(?=\s+[A-Z][a-z])")
+# These abbreviations can end a sentence. A number or lowercase continuation
+# keeps the dot internal (for example, "Jan. 12" or "etc. before lunch").
+_CONTEXTUAL_ABBR_RE = re.compile(
+    r"\b(?i:etc|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.(?=\s+[a-z\d])"
+)
+_TELUGU_RUPEE_RE = re.compile(r"రూ\.(?=\s*\d)")
 _DECIMAL_OR_PCT_ABBR_SPLIT_RE = re.compile(r"(?<=\d)\.(?=\d)")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
+# Keep closing dialogue punctuation on the preceding sentence. Lowercase
+# attribution after a quote belongs to the same sentence ("Go!" she said).
+_SENTENCE_SPLIT_RE = re.compile(
+    r"""(?<=[.!?।])(?P<closing>["'”’»）)\]]+)(?!\s+[a-z])\s+|(?<=[.!?।])\s+"""
+)
 
 _TRAILING_CONTINUATION_LINE_RE = re.compile(
-    r"(?:₹|\$|\b(?:Rs|Re|Dr|Mr|Mrs|Ms|Prof|Sr|Jr|No|Nos|approx|Fig)\.?)\s*$",
+    r"(?:రూ\.|₹|\$|\b(?:Rs|Re|Dr|Mr|Mrs|Ms|Prof|Sr|Jr|No|Nos|approx|Fig)\.?)\s*$",
     re.IGNORECASE,
 )
 _TRAILING_ABBR_FRAGMENT_RE = re.compile(
@@ -38,7 +49,9 @@ _WORD_CHAR_RE = re.compile(r"[A-Za-z0-9\u0C00-\u0C7F]")
 
 def _protect_dots(text: str) -> str:
     protected = _MULTI_DOT_ABBR_RE.sub(lambda m: m.group(0).replace(".", _DOT_SENTINEL), text)
-    protected = _CHAINED_INITIAL_RE.sub(lambda m: f"{m.group(1)}{_DOT_SENTINEL}", protected)
+    protected = _CHAINED_INITIAL_RE.sub(lambda m: m.group().replace(".", _DOT_SENTINEL), protected)
+    protected = _CONTEXTUAL_ABBR_RE.sub(lambda m: m.group()[:-1] + _DOT_SENTINEL, protected)
+    protected = _TELUGU_RUPEE_RE.sub("రూ" + _DOT_SENTINEL, protected)
     protected = _NON_TERMINAL_ABBR_RE.sub(lambda m: f"{m.group(1)}{_DOT_SENTINEL}", protected)
     protected = _DECIMAL_OR_PCT_ABBR_SPLIT_RE.sub(_DOT_SENTINEL, protected)
     return protected
@@ -126,8 +139,12 @@ def split_sentences(text: str, *, min_fragment_words: int = 1) -> list[str]:
     raw_fragments: list[str] = []
     for line in lines:
         protected = _protect_dots(line)
-        parts = [_restore_dots(p).strip() for p in _SENTENCE_SPLIT_RE.split(protected) if p.strip()]
-        raw_fragments.extend(parts)
+        start = 0
+        for boundary in _SENTENCE_SPLIT_RE.finditer(protected):
+            end = boundary.start() + len(boundary.group("closing") or "")
+            raw_fragments.append(_restore_dots(protected[start:end]))
+            start = boundary.end()
+        raw_fragments.append(_restore_dots(protected[start:]))
 
     merged = _merge_small_fragments(raw_fragments, min_fragment_words=max(1, int(min_fragment_words)))
     if not merged and raw:

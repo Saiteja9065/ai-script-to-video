@@ -14,21 +14,27 @@ class GlossaryEntry:
     term_en: str
     preferred_te: str
     preserve_context: str = ""
+    validation_stems: tuple[str, ...] = ()
+
+    def matches_telugu(self, text: str) -> bool:
+        return self.preferred_te in text or any(stem in text for stem in self.validation_stems)
 
 
 FINANCIAL_GLOSSARY: tuple[GlossaryEntry, ...] = (
     GlossaryEntry("RBI", "ఆర్‌బీఐ", "Reserve Bank of India acronym"),
-    GlossaryEntry("Repo rate", "రెపో రేటు", "Policy benchmark interest rate"),
+    GlossaryEntry("Repo rate", "రెపో రేటు", "Policy benchmark interest rate", ("రెపో రేట్", "రెపో")),
     GlossaryEntry("EMI", "ఈఎంఐ", "Equated Monthly Installment acronym"),
     GlossaryEntry("MCLR", "ఎంసీఎల్ఆర్", "Marginal Cost of Funds based Lending Rate acronym"),
-    GlossaryEntry("Basis points", "బేసిస్ పాయింట్లు", "Percentage rate increment unit"),
-    GlossaryEntry("Floating-rate loan", "ఫ్లోటింగ్ వడ్డీ రేటు రుణం", "Variable benchmark-linked loan"),
-    GlossaryEntry("Fixed-rate loan", "స్థిర వడ్డీ రేటు రుణం", "Fixed-interest period loan"),
+    GlossaryEntry("Basis points", "బేసిస్ పాయింట్లు", "Percentage rate increment unit", ("బేసిస్ పాయింట్",)),
+    GlossaryEntry("Floating-rate loan", "ఫ్లోటింగ్ వడ్డీ రేటు రుణం", "Variable benchmark-linked loan", ("ఫ్లోటింగ్ వడ్డీ", "ఫ్లోటింగ్ రుణ", "ఫ్లోటింగ్")),
+    GlossaryEntry("Floating-rate home loan", "ఫ్లోటింగ్ వడ్డీ రేటు గృహ రుణం", "Variable-rate housing loan", ("ఫ్లోటింగ్",)),
+    GlossaryEntry("Fixed-rate loan", "స్థిర వడ్డీ రేటు రుణం", "Fixed-interest period loan", ("స్థిర వడ్డీ", "స్థిర రుణ")),
     GlossaryEntry("Benchmark", "బెంచ్‌మార్క్", "Reference lending rate index"),
     GlossaryEntry("Reset date", "రీసెట్ తేదీ", "Date when lender updates rate"),
-    GlossaryEntry("Home loan", "గృహ రుణం", "Housing mortgage loan"),
+    GlossaryEntry("Home loan", "గృహ రుణం", "Housing mortgage loan", ("గృహ రుణ", "గృహరుణ")),
     GlossaryEntry("Borrower", "రుణగ్రహీత", "Person who borrows money"),
-    GlossaryEntry("Repayment period", "రుణ చెల్లింపు కాలవ్యవధి", "Loan tenure / repayment duration"),
+    GlossaryEntry("Lender", "రుణదాత", "Person or institution lending money", ("ఋణదాత",)),
+    GlossaryEntry("Repayment period", "రుణ చెల్లింపు కాలవ్యవధి", "Loan tenure / repayment duration", ("రుణ చెల్లింపు", "కాలవ్యవధి")),
     GlossaryEntry("Interest cost", "వడ్డీ ఖర్చు", "Cost of interest paid on loan"),
     GlossaryEntry("Total interest", "మొత్తం వడ్డీ", "Cumulative interest over tenure"),
 )
@@ -51,7 +57,10 @@ def get_active_glossary(extra_entries: dict[str, str] | None = None) -> tuple[Gl
 
 
 def _term_matches_english(term_en: str, text_en_lower: str) -> bool:
-    pattern = rf"(?<![A-Za-z0-9]){re.escape(term_en.lower()).replace(r'\-', r'[-\s]')}(?![A-Za-z0-9])"
+    term = re.escape(term_en.lower()).replace(r"\-", r"[-\s]").replace(r"\ ", r"[-\s]+")
+    if term_en.lower() in {"borrower", "lender"} or term_en.lower().endswith("loan"):
+        term += "s?"
+    pattern = rf"(?<![A-Za-z0-9]){term}(?![A-Za-z0-9])"
     return bool(re.search(pattern, text_en_lower))
 
 
@@ -84,10 +93,6 @@ def format_glossary_prompt_block(
 
 
 _GLOSSARY_BY_KEY: dict[str, str] = {entry.term_en.lower(): entry.preferred_te for entry in FINANCIAL_GLOSSARY}
-
-
-def _glossary_term(term_en: str, fallback: str = "") -> str:
-    return _GLOSSARY_BY_KEY.get(term_en.lower(), fallback)
 
 
 def _sub_with_suffix(
@@ -148,6 +153,10 @@ def normalize_telugu_terminology(
 
     src_lower = str(source_en or "").lower()
     out = text
+    custom_entries = tuple(glossary or ())
+    targets = _GLOSSARY_BY_KEY
+    if custom_entries:
+        targets = {**targets, **{entry.term_en.lower(): entry.preferred_te for entry in custom_entries}}
     op_kw = {
         "scene_number": scene_number,
         "field": field,
@@ -162,7 +171,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])rbi(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"RBI|ఆర్[\u200C\u200D\s]*బి[\u200C\u200D\s]*ఐ|ఆర్బీఐ",
-            _glossary_term("RBI", "ఆర్‌బీఐ"),
+            targets["rbi"],
             out,
             term_en="RBI",
             **op_kw,
@@ -171,7 +180,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])emis?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"EMI|ఎమ్[\u200C\u200D\s]*ఐ|ఎం[\u200C\u200D\s]*ఐ|ఇఎమ్[\u200C\u200D\s]*ఐ|ఇఎంఐ|ఈఎమ్ఐ",
-            _glossary_term("EMI", "ఈఎంఐ"),
+            targets["emi"],
             out,
             term_en="EMI",
             **op_kw,
@@ -180,7 +189,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])mclr(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"MCLR|ఎం[\u200C\u200D\s]*సీ[\u200C\u200D\s]*ఎల్[\u200C\u200D\s]*ఆర్|ఎంఎల్ఆర్|ఎంసీఎల్‌ఆర్",
-            _glossary_term("MCLR", "ఎంసీఎల్ఆర్"),
+            targets["mclr"],
             out,
             term_en="MCLR",
             **op_kw,
@@ -189,7 +198,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])repo(?:\s+rate)?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"రిపో\s+రేటు|రిపో\s+రేట్|రెపో\s+రేట్",
-            _glossary_term("Repo rate", "రెపో రేటు"),
+            targets["repo rate"],
             out,
             term_en="Repo rate",
             **op_kw,
@@ -198,7 +207,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])basis\s+points?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"బేసిస్\s+పాయింట్స్",
-            _glossary_term("Basis points", "బేసిస్ పాయింట్లు"),
+            targets["basis points"],
             out,
             term_en="Basis points",
             **op_kw,
@@ -207,7 +216,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])benchmarks?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"బెంచ్\s*మార్కెట్|బెంచ్\s*మార్క్",
-            _glossary_term("Benchmark", "బెంచ్‌మార్క్"),
+            targets["benchmark"],
             out,
             term_en="Benchmark",
             **op_kw,
@@ -216,7 +225,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])reset\s+dates?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"రీసెట్\s+డేట్|రిసెట్\s+డేట్",
-            _glossary_term("Reset date", "రీసెట్ తేదీ"),
+            targets["reset date"],
             out,
             term_en="Reset date",
             **op_kw,
@@ -225,7 +234,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])home[-\s]loans?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"ఇంటి\s+లోను|ఇంటి\s+లోన్|హోమ్\s+లోన్|హోం\s+లోన్",
-            _glossary_term("Home loan", "గృహ రుణం"),
+            targets["home loan"],
             out,
             term_en="Home loan",
             **op_kw,
@@ -233,9 +242,18 @@ def normalize_telugu_terminology(
 
     # Never rewrite a rate into a loan: only normalize explicit loan forms when loan noun is present.
     if _has(r"(?<![a-z0-9])floating(?:[-\s]+(?:interest\s+)?rate)?\s+(?:home\s+)?loans?(?![a-z0-9])"):
+        floating_rate = r"(?:ఫ్లాటింగ్|ఫ్లోటింగ్)\s+(?:వడ్డీ\s+)?(?:రేటు|రేట్)"
+        # Match the explicit housing noun before the generic loan rule.
         out = _sub_with_suffix(
-            r"ఫ్లాటింగ్\s+(?:వడ్డీ\s+)?రేటు\s+(?:గృహ\s+రుణం|ఇంటి\s+లోను|లోన్|రుణం)|ఫ్లోటింగ్\s+(?:వడ్డీ\s+)?రేటు\s+(?:గృహ\s+రుణం|లోన్|లోను)|ఫ్లాటింగ్\s+రేట్\s+లోన్",
-            _glossary_term("Floating-rate loan", "ఫ్లోటింగ్ వడ్డీ రేటు రుణం"),
+            rf"{floating_rate}\s+(?:గృహ\s+రుణం|ఇంటి\s+లోను)",
+            targets["floating-rate home loan"],
+            out,
+            term_en="Floating-rate home loan",
+            **op_kw,
+        )
+        out = _sub_with_suffix(
+            rf"{floating_rate}\s+(?:లోన్|లోను|రుణం)",
+            targets["floating-rate loan"],
             out,
             term_en="Floating-rate loan",
             **op_kw,
@@ -252,7 +270,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])fixed[-\s]+(?:interest\s+)?rate\s+(?:home\s+)?loans?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"ఫిక్స్డ్\s+రేట్\s+లోన్|ఫిక్స్డ్\s+రేటు\s+లోన్|ఫిక్స్డ్\s+(?:వడ్డీ\s+)?రేటు\s+(?:రుణం|లోను)",
-            _glossary_term("Fixed-rate loan", "స్థిర వడ్డీ రేటు రుణం"),
+            targets["fixed-rate loan"],
             out,
             term_en="Fixed-rate loan",
             **op_kw,
@@ -270,7 +288,7 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])interest\s+costs?(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"వడ్డీ\s+ఖర్చులు",
-            _glossary_term("Interest cost", "వడ్డీ ఖర్చు"),
+            targets["interest cost"],
             out,
             term_en="Interest cost",
             **op_kw,
@@ -279,15 +297,15 @@ def normalize_telugu_terminology(
     if _has(r"(?<![a-z0-9])total\s+interest(?![a-z0-9])"):
         out = _sub_with_suffix(
             r"మొత్తం\s+వడ్డీలు",
-            _glossary_term("Total interest", "మొత్తం వడ్డీ"),
+            targets["total interest"],
             out,
             term_en="Total interest",
             **op_kw,
         )
 
     # Support any custom glossary overrides matching exact ASCII acronyms/tokens cleanly.
-    if glossary is not None:
-        for entry in glossary:
+    if custom_entries:
+        for entry in custom_entries:
             if _term_matches_english(entry.term_en, src_lower) and re.fullmatch(r"[A-Za-z0-9-]+", entry.term_en):
                 out = _sub_with_suffix(
                     re.escape(entry.term_en),
@@ -299,24 +317,6 @@ def normalize_telugu_terminology(
                 )
 
     return re.sub(r"\s{2,}", " ", out).strip()
-
-
-_GLOSSARY_VALIDATION_STEMS: dict[str, tuple[str, ...]] = {
-    "rbi": ("ఆర్‌బీఐ",),
-    "repo rate": ("రెపో రేటు", "రెపో రేట్", "రెపో"),
-    "emi": ("ఈఎంఐ",),
-    "mclr": ("ఎంసీఎల్ఆర్",),
-    "basis points": ("బేసిస్ పాయింట్",),
-    "floating-rate loan": ("ఫ్లోటింగ్ వడ్డీ", "ఫ్లోటింగ్ రుణ", "ఫ్లోటింగ్"),
-    "fixed-rate loan": ("స్థిర వడ్డీ", "స్థిర రుణ"),
-    "benchmark": ("బెంచ్‌మార్క్",),
-    "reset date": ("రీసెట్ తేదీ",),
-    "home loan": ("గృహ రుణ", "గృహరుణ"),
-    "borrower": ("రుణగ్రహీత",),
-    "repayment period": ("రుణ చెల్లింపు", "కాలవ్యవధి"),
-    "interest cost": ("వడ్డీ ఖర్చు",),
-    "total interest": ("మొత్తం వడ్డీ",),
-}
 
 
 def validate_telugu_glossary_compliance(
@@ -335,20 +335,17 @@ def validate_telugu_glossary_compliance(
     en_lower = en.lower()
     if "చొరబాటు" in te:
         return False, "glossary_hallucination_infiltration"
-    if "borrower" in en_lower and "lender" not in en_lower and re.search(r"[ఋర]ుణదాత", te):
-        return False, "glossary_semantic_role_reversal_borrower_lender"
-
     active = tuple(glossary) if glossary is not None else FINANCIAL_GLOSSARY
+    roles = {entry.term_en.lower(): entry for entry in active if entry.term_en.lower() in {"borrower", "lender"}}
+    for expected, opposite in (("borrower", "lender"), ("lender", "borrower")):
+        if (_term_matches_english(expected, en_lower) and not _term_matches_english(opposite, en_lower)
+                and opposite in roles and roles[opposite].matches_telugu(te)):
+            return False, f"glossary_semantic_role_reversal_{expected}_{opposite}"
+
     strict_src_lower = (str(source_en or "").strip() or en).lower()
     for entry in active:
-        key = entry.term_en.lower()
-        check_target_lower = strict_src_lower if key == "borrower" else en_lower
-        if not _term_matches_english(entry.term_en, check_target_lower) and not (
-            key == "borrower" and re.search(r"\bborrowers?\b", check_target_lower)
-        ):
-            continue
-        stems = _GLOSSARY_VALIDATION_STEMS.get(key) or (entry.preferred_te,)
-        if not any(stem in te for stem in stems):
+        check_target_lower = strict_src_lower if entry.term_en.lower() in roles else en_lower
+        if _term_matches_english(entry.term_en, check_target_lower) and not entry.matches_telugu(te):
             return False, f"missing_glossary_term:{entry.term_en}"
 
     return True, "ok"

@@ -21,6 +21,7 @@ TELUGU_TRANSLATION_BATCH_SIZE = max(1, int(os.getenv("TELUGU_TRANSLATION_BATCH_S
 ENGLISH_VOICE = os.getenv("ENGLISH_VOICE", "en-IN-NeerjaNeural")
 TELUGU_VOICE = os.getenv("TELUGU_VOICE", "te-IN-ShrutiNeural")
 FFMPEG_BINARY = os.getenv("FFMPEG_BINARY", "ffmpeg")
+RENDER_COMMAND_TIMEOUT_SECONDS = max(1, int(os.getenv("RENDER_COMMAND_TIMEOUT_SECONDS", "1800")))
 FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")
 
 VIDEO_WIDTH = int(os.getenv("VIDEO_WIDTH", "1080"))

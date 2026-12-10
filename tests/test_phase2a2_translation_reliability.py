@@ -246,7 +246,7 @@ def test_expand_scenes_further_preserves_valid_telugu_for_unchanged_scenes(monke
             return _mock_json_response({
                 "scenes": [{
                     "scene_number": 1,
-                    "narration_te": "ఒక చిన్న దయగల పని సమాజాన్ని మార్చగలదు. పొరుగువారు ప్రతి ఉదయం ఆప్యాయతతో కలుస్తారు.",
+                    "narration_te": "మొదటి మూల వాక్యం అలాగే ఉంది. మొదటి సన్నివేశం కొనసాగుతూ సమాజ కథను మరింత లోతుగా వివరిస్తుంది. పొరుగువారు ప్రతి ఉదయం ఆప్యాయతతో కొత్త ఉత్సాహంతో కలుస్తారు.",
                     "headline_te": "ఉదయపు ఆప్యాయత",
                 }]
             })

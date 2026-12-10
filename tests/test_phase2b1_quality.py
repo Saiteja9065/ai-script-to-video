@@ -214,6 +214,49 @@ def test_approved_telugu_survives_translation_expansion_and_repair(monkeypatch, 
     assert sb["scenes"][0]["approved_narration_te"] == approved_s1
 
 
+@pytest.mark.parametrize("hash_state", ["missing", "stale", "matching"])
+def test_job_exposes_approval_hash_warnings(monkeypatch, tmp_path, hash_state):
+    english = "The children play outside."
+    approved = "పిల్లలు బయట ఆడుకుంటారు."
+    machine = "పిల్లలు బయట ఆటలు ఆడతారు."
+    hashes = {
+        "missing": None,
+        "stale": ["old-source-hash"],
+        "matching": [script_analyzer.compute_source_text_hash(english)],
+    }
+    monkeypatch.setattr(main, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(main, "ASSETS_DIR", tmp_path / "assets")
+    monkeypatch.setattr(script_analyzer.requests, "post", lambda *a, **kw: _mock_json_response({
+        "scenes": [{"scene_number": 1, "narration_te": machine, "headline_te": "పిల్లల ఆటలు",
+                    "headline": "Playing Outside", "visual_prompt": "Children in a park"}]
+    }))
+    monkeypatch.setattr(main, "generate_visual", lambda scene, path: path)
+    def voice(text, lang, path):
+        path.write_bytes(b"audio")
+        return path
+
+    monkeypatch.setattr(main, "generate_voice", voice)
+    monkeypatch.setattr(main, "media_duration", lambda path: 2.0)
+    monkeypatch.setattr(main, "render_video", lambda scenes, audio, img, out, **kw: (out.write_bytes(b"mp4"), 2.0)[1])
+    job_id = "approval-" + hash_state
+    monkeypatch.setitem(main._jobs, job_id, {"job_id": job_id, "outputs": {}})
+    main._process_job(job_id, GenerateRequest(
+        script=english, generate_english=False, approved_telugu=[approved],
+        approved_headlines_te={1: "పిల్లల ఆటలు"}, approved_source_hashes=hashes[hash_state],
+    ))
+    job = main.get_job(job_id)
+    assert job["status"] == "completed", job.get("error")
+    storyboard = json.loads((tmp_path / "jobs" / job_id / "storyboard.json").read_text(encoding="utf-8"))
+    notices = [w for w in job["warnings"] if "source hash" in w]
+    assert job["warnings"] == storyboard["warnings"]
+    if hash_state == "matching":
+        assert notices == []
+    else:
+        assert len(notices) == 1
+        assert "Scene 1" in notices[0] and hash_state in notices[0]
+    assert storyboard["scenes"][0]["narration_te"] == (machine if hash_state == "stale" else approved)
+
+
 def test_editorial_headline_validation_rejects_fragments_and_omits_broken_titles():
     # Exact regression fragments from job 579e3c28-74a8-438a-b129-c39bd58c122b must fail validation.
     assert script_analyzer.is_editorial_english_headline(

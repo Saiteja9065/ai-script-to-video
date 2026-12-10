@@ -312,22 +312,8 @@ def validate_telugu_scene_alignment(
             and te_words >= max(4, int(en_words * 0.40))
             and len(te_chars) >= int(en_non_ws * 0.50)
         )
-        if len(te_sentences) < max(2, len(en_sentences) - 1) and not has_compound_join:
+        if len(te_sentences) < len(en_sentences) and not has_compound_join:
             return False, f"missing_sentences ({len(te_sentences)} vs {len(en_sentences)} en sentences)"
-        if len(en_sentences) >= 2 and len(te_sentences) < len(en_sentences) and not has_compound_join:
-            # Verify the trailing sentence did not lose characters, quantities, or glossary concepts.
-            last_en = en_sentences[-1]
-            last_pcts, last_nums = _extract_numeric_tokens(_ORDINAL_LABEL_RE.sub("", last_en))
-            te_norm_last = te.translate(_TELUGU_DIGITS_MAP)
-            te_pcts_last, te_nums_last = _extract_numeric_tokens(te_norm_last)
-            for num in last_nums | last_pcts:
-                if num not in te_nums_last and num not in te_pcts_last:
-                    return False, f"missing_trailing_sentence_number:{num}"
-            last_ok, last_reason = validate_telugu_glossary_compliance(
-                last_en, te, source_en=last_en
-            )
-            if not last_ok:
-                return False, f"missing_trailing_sentence_{last_reason}"
 
     # Verify important quantitative numbers and percentages from English are preserved in Telugu.
     en_quant_source = _ORDINAL_LABEL_RE.sub("", en)
