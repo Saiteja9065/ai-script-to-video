@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 from queue import Empty, Full, Queue
 import shutil
+import sqlite3
+import logging
 import re
 import stat
 from threading import Event, Lock, RLock, Thread
@@ -73,6 +75,7 @@ async def _app_lifespan(_app: FastAPI):
     global _shutting_down
     with _worker_lock:
         _shutting_down = False
+        _retry_terminal_writes()
         _restore_jobs()
     try:
         yield
@@ -95,11 +98,34 @@ def _store() -> JobStore:
     return JobStore(JOBS_DIR.parent / "app.db")
 
 
+_pending_terminal_writes: dict[str, dict] = {}
+logger = logging.getLogger(__name__)
+
+
+def _retry_terminal_writes() -> None:
+    with _jobs_lock:
+        for jid, snapshot in list(_pending_terminal_writes.items()):
+            try:
+                _store().save(snapshot)
+            except (sqlite3.Error, OSError):
+                # One unavailable database serves the whole queue. Try again later.
+                break
+            del _pending_terminal_writes[jid]
+
+
 def _update_job(job_id: str, **changes) -> None:
-    """Caller holds _jobs_lock. Publish the durable state before updating the live cache."""
+    """Caller holds _jobs_lock. Keep the final live status even if storage goes offline."""
     snapshot = {**_jobs[job_id], **changes, "job_id": job_id}
-    _store().save(snapshot)
     _jobs[job_id] = snapshot
+    try:
+        _store().save(snapshot)
+    except (sqlite3.Error, OSError):
+        if snapshot["status"] not in ("completed", "failed", "interrupted"):
+            raise
+        logger.exception("Could not persist final status for %s; queued for retry", job_id)
+        _pending_terminal_writes[job_id] = snapshot
+    else:
+        _pending_terminal_writes.pop(job_id, None)
 
 
 def _legacy_completed_job(job_id: str) -> dict | None:
@@ -120,6 +146,13 @@ def _legacy_completed_job(job_id: str) -> dict | None:
             "outputs": record["outputs"], "warnings": [], "error": None}
 
 
+def _recovered_completion(job_id: str) -> dict | None:
+    try:
+        return _legacy_completed_job(job_id)
+    except OSError:
+        return None
+
+
 def _restore_jobs() -> None:
     """Restore pending work before opening admission; the service owns one worker."""
     global _job_queue
@@ -129,16 +162,23 @@ def _restore_jobs() -> None:
     pending = Queue()
     with _jobs_lock:
         _jobs.clear()
-        for job, request in _store().unfinished():
+        _jobs.update(_pending_terminal_writes)
+        for job, request in _store().recover_unfinished():
             jid = job["job_id"]
+            if jid in _pending_terminal_writes:
+                continue
+            if not _is_valid_job_id(jid):
+                logger.warning("Skipping invalid stored job ID %r", jid)
+                continue
             _jobs[jid] = job
-            if job["status"] == "queued":
+            # The DB write may have been lost after the job finished: never re-run a completed job.
+            completed = _recovered_completion(jid)
+            if job["status"] == "queued" and not completed:
                 try:
                     pending.put_nowait((jid, GenerateRequest.model_validate_json(request)))
                 except ValueError:
                     _update_job(jid, status="failed", message="Recovery failed", error="Saved job request is invalid.")
                 continue
-            completed = _legacy_completed_job(jid)
             if completed:
                 _update_job(jid, status="completed", message=completed["message"], outputs=completed["outputs"], error=None)
             else:
@@ -148,7 +188,7 @@ def _restore_jobs() -> None:
     # new submissions observe the current limit.
     pending.maxsize = capacity
     _job_queue = pending
-    if not pending.empty():
+    if not pending.empty() or _pending_terminal_writes:
         _ensure_worker_started()
 
 
@@ -168,7 +208,13 @@ def _job_worker_loop(cancel: Event) -> None:
     """Process queued video generation jobs sequentially on a single bounded worker."""
     render_cancel_event.set(cancel)
     while True:
-        item = _job_queue.get()
+        _retry_terminal_writes()
+        with _jobs_lock:
+            retry_pending = bool(_pending_terminal_writes)
+        try:
+            item = _job_queue.get(timeout=2 if retry_pending else None)
+        except Empty:
+            continue
         if item is _SHUTDOWN_SENTINEL:
             _job_queue.task_done()
             break
@@ -177,7 +223,10 @@ def _job_worker_loop(cancel: Event) -> None:
             _process_job(job_id, request)
         except Exception as exc:
             traceback.print_exc()
-            _mark_job_failed_if_active(job_id, f"Unhandled worker error: {exc}")
+            try:
+                _mark_job_failed_if_active(job_id, f"Unhandled worker error: {exc}")
+            except Exception:
+                logger.exception("Failed to record worker failure for %s", job_id)
         finally:
             _job_queue.task_done()
 
@@ -254,8 +303,9 @@ def reset_job_queue(*, maxsize: int | None = None, clear_jobs: bool = False) -> 
         size = max(1, int(maxsize if maxsize is not None else JOB_QUEUE_MAXSIZE))
         _job_queue = Queue(maxsize=size)
         _shutting_down = False
-    if clear_jobs:
-        with _jobs_lock:
+    with _jobs_lock:
+        _pending_terminal_writes.clear()
+        if clear_jobs:
             _jobs.clear()
 
 

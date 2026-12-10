@@ -5,6 +5,7 @@ __pycache__/
 venv/
 .env
 .streamlit/
+storage/app.db*
 storage/jobs/*
 storage/assets/*
 !storage/.gitkeep
